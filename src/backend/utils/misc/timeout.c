@@ -16,6 +16,7 @@
 
 #include <sys/time.h>
 
+#include "common/pg_prng.h"
 #include "miscadmin.h"
 #include "storage/latch.h"
 #include "utils/timeout.h"
@@ -33,10 +34,20 @@ typedef struct timeout_params
 
 	/* callback function for timeout, or NULL if timeout not registered */
 	timeout_handler_proc timeout_handler;
+	bool		notify_latch;	/* immutable after registration */
 
 	TimestampTz start_time;		/* time that timeout was last activated */
 	TimestampTz fin_time;		/* time it is, or was last, due to fire */
 	int			interval_in_ms; /* time between firings, or 0 if just once */
+
+	/* Private scheduling state for a jittered repeating timeout. */
+	bool		jittered;
+	bool		jitter_rearm_pending;
+	uint32		jitter_min_us;
+	uint32		jitter_max_us;
+	pg_prng_state jitter_random;
+	uint64		jitter_resets;
+	bool		jitter_failed;
 } timeout_params;
 
 /*
@@ -45,11 +56,14 @@ typedef struct timeout_params
 static timeout_params all_timeouts[MAX_TIMEOUTS];
 static bool all_timeouts_initialized = false;
 
+#define TIMEOUT_JITTER_PRNG_ATTEMPTS 64
+
 /*
  * List of active timeouts ordered by their fin_time and priority.
  * This list is subject to change by the interrupt handler, so it's volatile.
  */
 static volatile int num_active_timeouts = 0;
+static volatile int num_active_quiet_timeouts = 0;
 static timeout_params *volatile active_timeouts[MAX_TIMEOUTS];
 
 /*
@@ -121,6 +135,8 @@ insert_timeout(TimeoutId id, int index)
 
 	Assert(!all_timeouts[id].active);
 	all_timeouts[id].active = true;
+	if (!all_timeouts[id].notify_latch)
+		num_active_quiet_timeouts++;
 
 	for (i = num_active_timeouts - 1; i >= index; i--)
 		active_timeouts[i + 1] = active_timeouts[i];
@@ -144,6 +160,11 @@ remove_timeout_index(int index)
 
 	Assert(active_timeouts[index]->active);
 	active_timeouts[index]->active = false;
+	if (!active_timeouts[index]->notify_latch)
+	{
+		Assert(num_active_quiet_timeouts > 0);
+		num_active_quiet_timeouts--;
+	}
 
 	for (i = index + 1; i < num_active_timeouts; i++)
 		active_timeouts[i - 1] = active_timeouts[i];
@@ -156,7 +177,7 @@ remove_timeout_index(int index)
  */
 static void
 enable_timeout(TimeoutId id, TimestampTz now, TimestampTz fin_time,
-			   int interval_in_ms)
+			   int interval_in_ms, bool jittered)
 {
 	int			i;
 
@@ -192,6 +213,9 @@ enable_timeout(TimeoutId id, TimestampTz now, TimestampTz fin_time,
 	all_timeouts[id].start_time = now;
 	all_timeouts[id].fin_time = fin_time;
 	all_timeouts[id].interval_in_ms = interval_in_ms;
+	all_timeouts[id].jittered = jittered;
+	/* An explicit reschedule supersedes a deferred automatic rearm. */
+	all_timeouts[id].jitter_rearm_pending = false;
 
 	insert_timeout(id, i);
 }
@@ -350,6 +374,48 @@ schedule_alarm(TimestampTz now)
 }
 
 
+/*
+ * Rearm only after all currently due callbacks have finished.  In particular,
+ * another timeout's callback must not make this jittered timeout fire again
+ * while the interrupted backend has not yet resumed.
+ */
+static void
+rearm_jittered_timeout(timeout_params *timeout)
+{
+	TimestampTz now;
+	TimestampTz new_fin_time;
+	uint64		delay_us;
+
+	if (!pg_prng_uint64_range_bounded(&timeout->jitter_random,
+									 timeout->jitter_min_us,
+									 timeout->jitter_max_us,
+									 TIMEOUT_JITTER_PRNG_ATTEMPTS, &delay_us))
+	{
+		timeout->jitter_failed = true;
+		return;
+	}
+	/* Include the draw itself in the lateness check. */
+	now = GetCurrentTimestamp();
+	if (timeout->fin_time > PG_INT64_MAX - (int64) delay_us)
+	{
+		timeout->jitter_failed = true;
+		return;
+	}
+	new_fin_time = timeout->fin_time + (int64) delay_us;
+	if (new_fin_time <= now)
+	{
+		if (timeout->jitter_resets == PG_UINT64_MAX ||
+			now > PG_INT64_MAX - (int64) delay_us)
+		{
+			timeout->jitter_failed = true;
+			return;
+		}
+		timeout->jitter_resets++;
+		new_fin_time = now + (int64) delay_us;
+	}
+	enable_timeout(timeout->index, now, new_fin_time, 0, true);
+}
+
 /*****************************************************************************
  * Signal handler
  *****************************************************************************/
@@ -363,6 +429,11 @@ schedule_alarm(TimestampTz now)
 static void
 handle_sig_alarm(SIGNAL_ARGS)
 {
+	bool		latch_notified = false;
+	bool		jitter_fired[MAX_TIMEOUTS] = {false};
+	timeout_params *jitter_rearm[MAX_TIMEOUTS];
+	int			jitter_rearm_count = 0;
+
 	/*
 	 * Bump the holdoff counter, to make sure nothing we call will process
 	 * interrupts directly. No timeout handler should do that, but these
@@ -371,10 +442,16 @@ handle_sig_alarm(SIGNAL_ARGS)
 	HOLD_INTERRUPTS();
 
 	/*
-	 * SIGALRM is always cause for waking anything waiting on the process
-	 * latch.
+	 * Explicitly quiet timeouts do their work in the callback without needing
+	 * to return control to a latch waiter.  If any are active, inspect the
+	 * due set below.  Otherwise retain immediate notification.  Do not inspect
+	 * the active list while mainline may be changing it.
 	 */
-	SetLatch(MyLatch);
+	if (!alarm_enabled || num_active_quiet_timeouts == 0)
+	{
+		SetLatch(MyLatch);
+		latch_notified = true;
+	}
 
 	/*
 	 * Always reset signal_pending, even if !alarm_enabled, since indeed no
@@ -398,14 +475,55 @@ handle_sig_alarm(SIGNAL_ARGS)
 		{
 			TimestampTz now = GetCurrentTimestamp();
 
+			/* Suppress only when every initially due reason is quiet. */
+			if (!latch_notified)
+			{
+				bool		notify = now < active_timeouts[0]->fin_time;
+
+				for (int i = 0; !notify && i < num_active_timeouts &&
+					 now >= active_timeouts[i]->fin_time; i++)
+					notify = active_timeouts[i]->notify_latch;
+				if (notify)
+				{
+					SetLatch(MyLatch);
+					latch_notified = true;
+				}
+			}
+
 			/* While the first pending timeout has been reached ... */
 			while (num_active_timeouts > 0 &&
 				   now >= active_timeouts[0]->fin_time)
 			{
 				timeout_params *this_timeout = active_timeouts[0];
+				bool		was_jittered = this_timeout->jittered;
+
+				/* An ordinary timeout can become due during a quiet callback. */
+				if (!latch_notified && this_timeout->notify_latch)
+				{
+					SetLatch(MyLatch);
+					latch_notified = true;
+				}
 
 				/* Remove it from the active list */
 				remove_timeout_index(0);
+
+				if (was_jittered)
+				{
+					/*
+					 * Queue before invoking the callback so disable_timeout()
+					 * can cancel this automatic rearm.  Explicitly rescheduled
+					 * jittered timers also fire at most once per dispatch.
+					 */
+					this_timeout->jitter_rearm_pending = true;
+					if (jitter_fired[this_timeout->index])
+					{
+						now = GetCurrentTimestamp();
+						continue;
+					}
+					jitter_fired[this_timeout->index] = true;
+					Assert(jitter_rearm_count < MAX_TIMEOUTS);
+					jitter_rearm[jitter_rearm_count++] = this_timeout;
+				}
 
 				/* Mark it as fired */
 				this_timeout->indicator = true;
@@ -413,8 +531,8 @@ handle_sig_alarm(SIGNAL_ARGS)
 				/* And call its handler function */
 				this_timeout->timeout_handler();
 
-				/* If it should fire repeatedly, re-enable it. */
-				if (this_timeout->interval_in_ms > 0)
+				/* Keep existing fixed-period timeout behavior unchanged. */
+				if (!was_jittered && this_timeout->interval_in_ms > 0)
 				{
 					TimestampTz new_fin_time;
 
@@ -433,7 +551,7 @@ handle_sig_alarm(SIGNAL_ARGS)
 							TimestampTzPlusMilliseconds(now,
 														this_timeout->interval_in_ms);
 					enable_timeout(this_timeout->index, now, new_fin_time,
-								   this_timeout->interval_in_ms);
+								   this_timeout->interval_in_ms, false);
 				}
 
 				/*
@@ -444,8 +562,31 @@ handle_sig_alarm(SIGNAL_ARGS)
 				now = GetCurrentTimestamp();
 			}
 
-			/* Done firing timeouts, so reschedule next interrupt if any */
+			/*
+			 * Do not put a jittered timer back into the due list until all
+			 * callbacks above are done.  Cancellation or explicit rescheduling
+			 * from another callback takes precedence over automatic rearming.
+			 */
+			for (int i = 0; i < jitter_rearm_count; i++)
+			{
+				timeout_params *timeout = jitter_rearm[i];
+
+				if (!timeout->jitter_rearm_pending)
+					continue;
+				timeout->jitter_rearm_pending = false;
+				if (timeout->jittered && !timeout->active && !timeout->jitter_failed)
+					rearm_jittered_timeout(timeout);
+			}
+
+			/* Done firing timeouts, so reschedule next interrupt if any. */
+			if (jitter_rearm_count > 0)
+				now = GetCurrentTimestamp();
 			schedule_alarm(now);
+		}
+		else if (!latch_notified)
+		{
+			/* Preserve notification even for an unexpectedly empty list. */
+			SetLatch(MyLatch);
 		}
 	}
 
@@ -475,6 +616,7 @@ InitializeTimeouts(void)
 	disable_alarm();
 
 	num_active_timeouts = 0;
+	num_active_quiet_timeouts = 0;
 
 	for (i = 0; i < MAX_TIMEOUTS; i++)
 	{
@@ -482,9 +624,16 @@ InitializeTimeouts(void)
 		all_timeouts[i].active = false;
 		all_timeouts[i].indicator = false;
 		all_timeouts[i].timeout_handler = NULL;
+		all_timeouts[i].notify_latch = true;
 		all_timeouts[i].start_time = 0;
 		all_timeouts[i].fin_time = 0;
 		all_timeouts[i].interval_in_ms = 0;
+		all_timeouts[i].jittered = false;
+		all_timeouts[i].jitter_rearm_pending = false;
+		all_timeouts[i].jitter_min_us = 0;
+		all_timeouts[i].jitter_max_us = 0;
+		all_timeouts[i].jitter_resets = 0;
+		all_timeouts[i].jitter_failed = false;
 	}
 
 	all_timeouts_initialized = true;
@@ -504,7 +653,19 @@ InitializeTimeouts(void)
 TimeoutId
 RegisterTimeout(TimeoutId id, timeout_handler_proc handler)
 {
+	return RegisterTimeoutWithOptions(id, handler, 0);
+}
+
+/*
+ * As RegisterTimeout, with registration-time notification options.  An ordinary
+ * due callback is always preceded by SetLatch; all-quiet due sets may omit it.
+ * No-due and inactive/disabled signal deliveries retain default notification.
+ */
+TimeoutId
+RegisterTimeoutWithOptions(TimeoutId id, timeout_handler_proc handler, uint32 options)
+{
 	Assert(all_timeouts_initialized);
+	Assert((options & ~TIMEOUT_NO_LATCH) == 0);
 
 	/* There's no need to disable the signal handler here. */
 
@@ -523,6 +684,7 @@ RegisterTimeout(TimeoutId id, timeout_handler_proc handler)
 	Assert(all_timeouts[id].timeout_handler == NULL);
 
 	all_timeouts[id].timeout_handler = handler;
+	all_timeouts[id].notify_latch = (options & TIMEOUT_NO_LATCH) == 0;
 
 	return id;
 }
@@ -568,7 +730,7 @@ enable_timeout_after(TimeoutId id, int delay_ms)
 	/* Queue the timeout at the appropriate time. */
 	now = GetCurrentTimestamp();
 	fin_time = TimestampTzPlusMilliseconds(now, delay_ms);
-	enable_timeout(id, now, fin_time, 0);
+	enable_timeout(id, now, fin_time, 0, false);
 
 	/* Set the timer interrupt. */
 	schedule_alarm(now);
@@ -590,9 +752,48 @@ enable_timeout_every(TimeoutId id, TimestampTz fin_time, int delay_ms)
 
 	/* Queue the timeout at the appropriate time. */
 	now = GetCurrentTimestamp();
-	enable_timeout(id, now, fin_time, delay_ms);
+	enable_timeout(id, now, fin_time, delay_ms, false);
 
 	/* Set the timer interrupt. */
+	schedule_alarm(now);
+}
+
+/*
+ * Enable a repeating timeout with independent uniform integer intervals in
+ * [min_us, max_us].  fin_time specifies the first firing.  The dispatcher owns
+ * the private PRNG after this call; it does not use the backend's shared PRNG.
+ *
+ * Automatic jittered repeats fire at most once per signal dispatch.  An
+ * explicit jittered re-enable after a reason has fired is coalesced into its
+ * next interval; future one-shot reschedules and cancellations take precedence.
+ * Rearm after all due callbacks; if its intended deadline has passed, re-anchor
+ * to the current time plus the newly drawn interval.  Diagnostics
+ * count these schedule resets, not an inferred number of missed observations.
+ * Counter or timestamp overflow stops rearming and records failure.
+ */
+void
+enable_timeout_every_jittered(TimeoutId id, TimestampTz fin_time,
+							  uint32 min_us, uint32 max_us, uint64 seed)
+{
+	TimestampTz now;
+	timeout_params *timeout;
+
+	Assert(all_timeouts_initialized);
+	Assert(all_timeouts[id].timeout_handler != NULL);
+	if (min_us == 0 || max_us < min_us)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid interval for jittered timeout")));
+
+	disable_alarm();
+	timeout = &all_timeouts[id];
+	timeout->jitter_min_us = min_us;
+	timeout->jitter_max_us = max_us;
+	pg_prng_seed(&timeout->jitter_random, seed);
+	timeout->jitter_resets = 0;
+	timeout->jitter_failed = false;
+	now = GetCurrentTimestamp();
+	enable_timeout(id, now, fin_time, 0, true);
 	schedule_alarm(now);
 }
 
@@ -613,7 +814,7 @@ enable_timeout_at(TimeoutId id, TimestampTz fin_time)
 
 	/* Queue the timeout at the appropriate time. */
 	now = GetCurrentTimestamp();
-	enable_timeout(id, now, fin_time, 0);
+	enable_timeout(id, now, fin_time, 0, false);
 
 	/* Set the timer interrupt. */
 	schedule_alarm(now);
@@ -648,17 +849,17 @@ enable_timeouts(const EnableTimeoutParams *timeouts, int count)
 			case TMPARAM_AFTER:
 				fin_time = TimestampTzPlusMilliseconds(now,
 													   timeouts[i].delay_ms);
-				enable_timeout(id, now, fin_time, 0);
+				enable_timeout(id, now, fin_time, 0, false);
 				break;
 
 			case TMPARAM_AT:
-				enable_timeout(id, now, timeouts[i].fin_time, 0);
+				enable_timeout(id, now, timeouts[i].fin_time, 0, false);
 				break;
 
 			case TMPARAM_EVERY:
 				fin_time = TimestampTzPlusMilliseconds(now,
 													   timeouts[i].delay_ms);
-				enable_timeout(id, now, fin_time, timeouts[i].delay_ms);
+				enable_timeout(id, now, fin_time, timeouts[i].delay_ms, false);
 				break;
 
 			default:
@@ -690,6 +891,9 @@ disable_timeout(TimeoutId id, bool keep_indicator)
 
 	/* Disable timeout interrupts for safety. */
 	disable_alarm();
+
+	/* Cancel even when this timeout awaits rearming by the dispatcher. */
+	all_timeouts[id].jitter_rearm_pending = false;
 
 	/* Find the timeout and remove it from the active list. */
 	if (all_timeouts[id].active)
@@ -731,6 +935,7 @@ disable_timeouts(const DisableTimeoutParams *timeouts, int count)
 
 		Assert(all_timeouts[id].timeout_handler != NULL);
 
+		all_timeouts[id].jitter_rearm_pending = false;
 		if (all_timeouts[id].active)
 			remove_timeout_index(find_active_timeout(id));
 
@@ -761,10 +966,12 @@ disable_all_timeouts(bool keep_indicators)
 	 */
 
 	num_active_timeouts = 0;
+	num_active_quiet_timeouts = 0;
 
 	for (i = 0; i < MAX_TIMEOUTS; i++)
 	{
 		all_timeouts[i].active = false;
+		all_timeouts[i].jitter_rearm_pending = false;
 		if (!keep_indicators)
 			all_timeouts[i].indicator = false;
 	}
@@ -827,4 +1034,24 @@ TimestampTz
 get_timeout_finish_time(TimeoutId id)
 {
 	return all_timeouts[id].fin_time;
+}
+
+/*
+ * Jittered-timeout diagnostics survive disable_timeout().  The caller must
+ * disable this timeout or block SIGALRM before reading these values.
+ */
+uint64
+get_timeout_jittered_resets(TimeoutId id)
+{
+	Assert(all_timeouts_initialized);
+	Assert(all_timeouts[id].timeout_handler != NULL);
+	return all_timeouts[id].jitter_resets;
+}
+
+bool
+get_timeout_jittered_failed(TimeoutId id)
+{
+	Assert(all_timeouts_initialized);
+	Assert(all_timeouts[id].timeout_handler != NULL);
+	return all_timeouts[id].jitter_failed;
 }

@@ -36,6 +36,7 @@ typedef enum TimeoutId
 	IDLE_STATS_UPDATE_TIMEOUT,
 	CLIENT_CONNECTION_CHECK_TIMEOUT,
 	STARTUP_PROGRESS_TIMEOUT,
+	EXPLAIN_WAIT_TIMEOUT,
 	/* First user-definable timeout reason */
 	USER_TIMEOUT,
 	/* Maximum number of timeout reasons */
@@ -72,15 +73,22 @@ typedef struct
 	bool		keep_indicator; /* keep the indicator flag? */
 } DisableTimeoutParams;
 
+/* Quiet callbacks do their work without requesting a latch wakeup. */
+#define TIMEOUT_NO_LATCH (1U << 0)
+
 /* timeout setup */
 extern void InitializeTimeouts(void);
 extern TimeoutId RegisterTimeout(TimeoutId id, timeout_handler_proc handler);
+extern TimeoutId RegisterTimeoutWithOptions(TimeoutId id,
+										   timeout_handler_proc handler, uint32 options);
 extern void reschedule_timeouts(void);
 
 /* timeout operation */
 extern void enable_timeout_after(TimeoutId id, int delay_ms);
 extern void enable_timeout_every(TimeoutId id, TimestampTz fin_time,
 								 int delay_ms);
+extern void enable_timeout_every_jittered(TimeoutId id, TimestampTz fin_time,
+										  uint32 min_us, uint32 max_us, uint64 seed);
 extern void enable_timeout_at(TimeoutId id, TimestampTz fin_time);
 extern void enable_timeouts(const EnableTimeoutParams *timeouts, int count);
 extern void disable_timeout(TimeoutId id, bool keep_indicator);
@@ -92,5 +100,9 @@ extern bool get_timeout_active(TimeoutId id);
 extern bool get_timeout_indicator(TimeoutId id, bool reset_indicator);
 extern TimestampTz get_timeout_start_time(TimeoutId id);
 extern TimestampTz get_timeout_finish_time(TimeoutId id);
+
+/* Read with the timeout disabled or SIGALRM blocked. */
+extern uint64 get_timeout_jittered_resets(TimeoutId id);
+extern bool get_timeout_jittered_failed(TimeoutId id);
 
 #endif							/* TIMEOUT_H */

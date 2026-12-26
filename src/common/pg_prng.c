@@ -167,6 +167,37 @@ pg_prng_uint64_range(pg_prng_state *state, uint64 rmin, uint64 rmax)
 }
 
 /*
+ * Like pg_prng_uint64_range(), but consume at most max_attempts random words.
+ * Return false if every candidate is rejected, leaving *result unchanged.
+ * Never substitute a biased candidate when the work limit is reached.
+ * Empty and singleton ranges require no random words, as in the unbounded API.
+ */
+bool
+pg_prng_uint64_range_bounded(pg_prng_state *state, uint64 rmin, uint64 rmax,
+						   uint32 max_attempts, uint64 *result)
+{
+	if (likely(rmax > rmin))
+	{
+		uint64		range = rmax - rmin;
+		uint32		rshift = 63 - pg_leftmost_one_pos64(range);
+
+		for (uint32 attempt = 0; attempt < max_attempts; attempt++)
+		{
+			uint64		val = xoroshiro128ss(state) >> rshift;
+
+			if (val <= range)
+			{
+				*result = rmin + val;
+				return true;
+			}
+		}
+		return false;
+	}
+	*result = rmin;
+	return true;
+}
+
+/*
  * Select a random int64 uniformly from the range [PG_INT64_MIN, PG_INT64_MAX].
  */
 int64

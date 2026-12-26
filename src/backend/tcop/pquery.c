@@ -19,6 +19,7 @@
 
 #include "access/xact.h"
 #include "commands/prepare.h"
+#include "executor/execContextProfile.h"
 #include "executor/executor.h"
 #include "executor/tstoreReceiver.h"
 #include "miscadmin.h"
@@ -58,6 +59,12 @@ static void PortalRunMulti(Portal portal,
 						   bool isTopLevel, bool setHoldSnapshot,
 						   DestReceiver *dest, DestReceiver *altdest,
 						   QueryCompletion *qc);
+static uint64 PortalRunFetchInternal(Portal portal, FetchDirection fdirection,
+									 long count, DestReceiver *dest,
+									 ExecContextProfileScope *saved);
+static pg_noinline uint64 PortalRunFetchMasked(Portal portal,
+											 FetchDirection fdirection,
+											 long count, DestReceiver *dest);
 static uint64 DoPortalRunFetch(Portal portal,
 							   FetchDirection fdirection,
 							   long count,
@@ -789,6 +796,7 @@ PortalRun(Portal portal, long count, bool isTopLevel,
 		  DestReceiver *dest, DestReceiver *altdest,
 		  QueryCompletion *qc)
 {
+	ExecContextProfileScope saved = {0};
 	bool		result;
 	uint64		nprocessed;
 	ResourceOwner saveTopTransactionResourceOwner;
@@ -838,6 +846,10 @@ PortalRun(Portal portal, long count, bool isTopLevel,
 	saveResourceOwner = CurrentResourceOwner;
 	savePortalContext = PortalContext;
 	saveMemoryContext = CurrentMemoryContext;
+	/* Nested callers can read a held cursor without entering ExecutorRun. */
+	if (unlikely(ActiveExecContextProfile != NULL))
+		saved = ExecContextProfileEnterUnknown(ActiveExecContextProfile,
+											   EXEC_CONTEXT_UNSUPPORTED_OTHER);
 	PG_TRY();
 	{
 		ActivePortal = portal;
@@ -922,9 +934,13 @@ PortalRun(Portal portal, long count, bool isTopLevel,
 			CurrentResourceOwner = saveResourceOwner;
 		PortalContext = savePortalContext;
 
+		if (saved.request_id)
+			ExecContextProfileRestore(saved);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+	if (saved.request_id)
+		ExecContextProfileRestore(saved);
 
 	if (saveMemoryContext == saveTopTransactionContext)
 		MemoryContextSwitchTo(TopTransactionContext);
@@ -1483,6 +1499,26 @@ PortalRunFetch(Portal portal,
 			   long count,
 			   DestReceiver *dest)
 {
+	if (ExecContextProfileNeedsMask(EXEC_CONTEXT_UNSUPPORTED_OTHER))
+		return PortalRunFetchMasked(portal, fdirection, count, dest);
+	return PortalRunFetchInternal(portal, fdirection, count, dest, NULL);
+}
+
+/* Reserve space for the saved context only at the outer mask boundary. */
+static pg_noinline uint64
+PortalRunFetchMasked(Portal portal, FetchDirection fdirection,
+					 long count, DestReceiver *dest)
+{
+	ExecContextProfileScope saved;
+
+	return PortalRunFetchInternal(portal, fdirection, count, dest, &saved);
+}
+
+static uint64
+PortalRunFetchInternal(Portal portal, FetchDirection fdirection,
+					   long count, DestReceiver *dest,
+					   ExecContextProfileScope *saved)
+{
 	uint64		result;
 	Portal		saveActivePortal;
 	ResourceOwner saveResourceOwner;
@@ -1502,6 +1538,10 @@ PortalRunFetch(Portal portal,
 	saveActivePortal = ActivePortal;
 	saveResourceOwner = CurrentResourceOwner;
 	savePortalContext = PortalContext;
+	/* A held cursor can read its tuplestore without entering ExecutorRun. */
+	if (saved)
+		*saved = ExecContextProfileEnterUnknown(ActiveExecContextProfile,
+											   EXEC_CONTEXT_UNSUPPORTED_OTHER);
 	PG_TRY();
 	{
 		ActivePortal = portal;
@@ -1550,9 +1590,13 @@ PortalRunFetch(Portal portal,
 		CurrentResourceOwner = saveResourceOwner;
 		PortalContext = savePortalContext;
 
+		if (saved)
+			ExecContextProfileRestore(*saved);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+	if (saved)
+		ExecContextProfileRestore(*saved);
 
 	MemoryContextSwitchTo(oldContext);
 

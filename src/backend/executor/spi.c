@@ -21,6 +21,7 @@
 #include "catalog/heap.h"
 #include "catalog/pg_type.h"
 #include "commands/trigger.h"
+#include "executor/execContextProfile.h"
 #include "executor/executor.h"
 #include "executor/spi_priv.h"
 #include "tcop/pquery.h"
@@ -1592,7 +1593,36 @@ SPI_cursor_parse_open(const char *name,
  *	Common code for SPI_cursor_open variants
  */
 static Portal
+SPI_cursor_open_internal_impl(const char *name, SPIPlanPtr plan,
+						 ParamListInfo paramLI, bool read_only);
+
+static Portal
 SPI_cursor_open_internal(const char *name, SPIPlanPtr plan,
+						 ParamListInfo paramLI, bool read_only)
+{
+	ExecContextProfileScope saved;
+	Portal		result;
+
+	/* Analysis and cached plan revalidation can block before planner(). */
+	if (ActiveExecContextProfile == NULL)
+		return SPI_cursor_open_internal_impl(name, plan, paramLI, read_only);
+
+	saved = ExecContextProfileEnterUnknown(ActiveExecContextProfile,
+										   EXEC_CONTEXT_UNSUPPORTED_OTHER);
+	PG_TRY();
+	{
+		result = SPI_cursor_open_internal_impl(name, plan, paramLI, read_only);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+	return result;
+}
+
+static Portal
+SPI_cursor_open_internal_impl(const char *name, SPIPlanPtr plan,
 						 ParamListInfo paramLI, bool read_only)
 {
 	CachedPlanSource *plansource;
@@ -2078,6 +2108,8 @@ SPI_plan_get_plan_sources(SPIPlanPtr plan)
 	return plan->plancache_list;
 }
 
+static CachedPlan *_SPI_plan_get_cached_plan(SPIPlanPtr plan);
+
 /*
  * SPI_plan_get_cached_plan --- get a SPI plan's generic CachedPlan,
  * if the SPI plan contains exactly one CachedPlanSource.  If not,
@@ -2092,6 +2124,31 @@ SPI_plan_get_plan_sources(SPIPlanPtr plan)
  */
 CachedPlan *
 SPI_plan_get_cached_plan(SPIPlanPtr plan)
+{
+	ExecContextProfileScope saved;
+	CachedPlan *cplan;
+
+	if (ActiveExecContextProfile == NULL)
+		return _SPI_plan_get_cached_plan(plan);
+
+	/* Revalidation can acquire relation locks before entering planner(). */
+	saved = ExecContextProfileEnterUnknown(ActiveExecContextProfile,
+										   EXEC_CONTEXT_UNSUPPORTED_OTHER);
+	PG_TRY();
+	{
+		cplan = _SPI_plan_get_cached_plan(plan);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+
+	return cplan;
+}
+
+static CachedPlan *
+_SPI_plan_get_cached_plan(SPIPlanPtr plan)
 {
 	CachedPlanSource *plansource;
 	CachedPlan *cplan;
@@ -2235,7 +2292,35 @@ spi_printtup(TupleTableSlot *slot, DestReceiver *self)
  * parsing is also left in CurrentMemoryContext.
  */
 static void
+_SPI_prepare_plan_impl(const char *src, SPIPlanPtr plan);
+
+static void
 _SPI_prepare_plan(const char *src, SPIPlanPtr plan)
+{
+	ExecContextProfileScope saved;
+
+	/* Analysis and cached plan revalidation can block before planner(). */
+	if (ActiveExecContextProfile == NULL)
+	{
+		_SPI_prepare_plan_impl(src, plan);
+		return;
+	}
+
+	saved = ExecContextProfileEnterUnknown(ActiveExecContextProfile,
+										   EXEC_CONTEXT_UNSUPPORTED_OTHER);
+	PG_TRY();
+	{
+		_SPI_prepare_plan_impl(src, plan);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+}
+
+static void
+_SPI_prepare_plan_impl(const char *src, SPIPlanPtr plan)
 {
 	List	   *raw_parsetree_list;
 	List	   *plancache_list;
@@ -2413,9 +2498,53 @@ _SPI_prepare_oneshot_plan(const char *src, SPIPlanPtr plan)
  *		false means any AFTER triggers are postponed to end of outer query
  */
 static int
+_SPI_execute_plan_impl(SPIPlanPtr plan, const SPIExecuteOptions *options,
+					   Snapshot snapshot, Snapshot crosscheck_snapshot,
+					   bool fire_triggers);
+
+static pg_noinline int
+_SPI_execute_plan_profiled(SPIPlanPtr plan, const SPIExecuteOptions *options,
+						   Snapshot snapshot, Snapshot crosscheck_snapshot,
+						   bool fire_triggers)
+{
+	ExecContextProfileScope saved;
+	int		result;
+
+	saved = ExecContextProfileEnterUnknown(ActiveExecContextProfile,
+										   EXEC_CONTEXT_UNSUPPORTED_OTHER);
+	PG_TRY();
+	{
+		result = _SPI_execute_plan_impl(plan, options, snapshot,
+										crosscheck_snapshot, fire_triggers);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+	return result;
+}
+
+static int
 _SPI_execute_plan(SPIPlanPtr plan, const SPIExecuteOptions *options,
 				  Snapshot snapshot, Snapshot crosscheck_snapshot,
 				  bool fire_triggers)
+{
+	/*
+	 * Analysis and cached plan revalidation can block before planner().
+	 * Keep the exception frame off the unprofiled recursive path.
+	 */
+	if (ExecContextProfileNeedsMask(EXEC_CONTEXT_UNSUPPORTED_OTHER))
+		return _SPI_execute_plan_profiled(plan, options, snapshot,
+										  crosscheck_snapshot, fire_triggers);
+	return _SPI_execute_plan_impl(plan, options, snapshot,
+								  crosscheck_snapshot, fire_triggers);
+}
+
+static int
+_SPI_execute_plan_impl(SPIPlanPtr plan, const SPIExecuteOptions *options,
+					   Snapshot snapshot, Snapshot crosscheck_snapshot,
+					   bool fire_triggers)
 {
 	int			my_res = 0;
 	uint64		my_processed = 0;

@@ -156,6 +156,41 @@ subtest 'interleaved scans keep their own wait events' => sub {
              @{$root->{'Wait Samples'}->{Events}}), 'no sibling event on parent');
   }
 };
+subtest 'nested SPI relation lock belongs to no outer node' => sub {
+  $node->safe_psql('postgres', q[
+    CREATE TABLE waits_lock(i int);
+    CREATE FUNCTION waits_dynamic() RETURNS int LANGUAGE plpgsql AS $$
+    BEGIN EXECUTE 'SELECT i FROM waits_lock'; RETURN 1; END $$;
+  ]);
+  my $holder = $node->background_psql('postgres');
+  my $reader = $node->background_psql('postgres');
+  $reader->query_safe(q[SET statement_timeout = '30s'; CREATE TEMP TABLE capture(doc jsonb)]);
+  $reader->query_safe('SELECT test_explain_waits_cached()');
+  for my $fn (qw(waits_dynamic test_explain_waits_cached)) {
+    $reader->query_safe('TRUNCATE capture');
+    $holder->query_safe('BEGIN; LOCK TABLE waits_lock IN ACCESS EXCLUSIVE MODE');
+    my $pid = $reader->query_safe('SELECT pg_backend_pid()');
+    $reader->query_until(qr/starting_capture/, qq[
+\\echo starting_capture
+INSERT INTO capture SELECT waits_explain('SELECT $fn()');
+  ]);
+    $node->poll_query_until('postgres', qq[
+      SELECT EXISTS (SELECT FROM pg_locks WHERE pid = $pid
+        AND relation = 'waits_lock'::regclass AND NOT granted)
+    ]) or die 'nested query did not block';
+    $holder->query_safe('SELECT pg_sleep(0.1); COMMIT');
+    my $doc = decode_json($reader->query_safe('SELECT doc FROM capture'))->[0];
+    my $w = $doc->{'Wait Sampling'};
+    my ($lock) = grep { $_->{'Wait Event'} eq 'relation' } @{$w->{Events}};
+    ok($lock && $lock->{Samples} > 0, 'observed the relation lock');
+    ok($w->{'Unknown Context Samples'} >= $lock->{Samples}, 'lock samples fit unknown population');
+    is(scalar(grep { $_->{'Wait Event'} eq 'relation' }
+        @{$doc->{Plan}{'Wait Samples'}{Events}}), 0, 'no relation wait charged to outer Result');
+  }
+  $holder->quit;
+  $reader->quit;
+};
+
 subtest 'excluded nested SQL and caught ERROR restore root token' => sub {
   my $doc=run_explain(q[SELECT test_explain_waits_nested('SELECT waits_catch()')]);
   ok(check_doc($doc),'population remains valid after caught nested ERROR');
@@ -175,6 +210,16 @@ for my $instrument (0,1) {
     ok($result->{ordinary},'cursor dispatch is ordinary during and after profile');
   };
 }
+subtest 'held cursor fetch masks and restores the root tuple token' => sub {
+  my $doc = decode_json($node->safe_psql('postgres', $serial . q[
+    BEGIN;
+    DECLARE waits_held CURSOR WITH HOLD FOR VALUES (1), (2);
+    COMMIT;
+    EXPLAIN (ANALYZE, WAITS, TIMING OFF, FORMAT JSON)
+      SELECT test_explain_waits_held();
+  ]))->[0];
+  ok(check_doc($doc), 'held cursor preserves the sample population');
+};
 subtest 'root abort permits same-backend recovery' => sub {
   my $doc=decode_json($node->safe_psql('postgres',$serial.'SELECT waits_recover()'))->[0];
   ok(check_doc($doc),'new profile succeeds after original ERROR');

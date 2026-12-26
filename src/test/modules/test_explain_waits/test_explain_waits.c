@@ -33,6 +33,7 @@
 #include "utils/builtins.h"
 #include "utils/memutils.h"
 #include "utils/portal.h"
+#include "utils/resowner.h"
 #include "utils/timeout.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
@@ -932,4 +933,70 @@ test_explain_waits_retired_scope(PG_FUNCTION_ARGS)
 		ExecContextProfileSampleToken(second) == EXEC_CONTEXT_TOKEN_INACTIVE;
 	MemoryContextDelete(arena);
 	PG_RETURN_BOOL(ok);
+}
+
+/* Prime a saved plan, then revalidate it in a later transaction. */
+PG_FUNCTION_INFO_V1(test_explain_waits_cached);
+
+Datum
+test_explain_waits_cached(PG_FUNCTION_ARGS)
+{
+	static SPIPlanPtr saved;
+	CachedPlan *cplan;
+
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "SPI_connect failed");
+	if (saved == NULL)
+	{
+		SPIPlanPtr	plan;
+
+		plan = SPI_prepare("SELECT i FROM public.waits_lock", 0, NULL);
+		if (plan == NULL || SPI_keepplan(plan) != 0)
+			elog(ERROR, "could not save test plan");
+		saved = plan;
+	}
+	cplan = SPI_plan_get_cached_plan(saved);
+	if (cplan == NULL)
+		elog(ERROR, "could not fetch cached plan");
+	ReleaseCachedPlan(cplan, CurrentResourceOwner);
+	SPI_finish();
+	PG_RETURN_BOOL(true);
+}
+
+/* A committed WITH HOLD cursor reads a tuplestore without ExecutorRun. */
+static bool
+check_held_slot(TupleTableSlot *slot, DestReceiver *self)
+{
+	require_context(true);
+	return true;
+}
+
+PG_FUNCTION_INFO_V1(test_explain_waits_held);
+
+Datum
+test_explain_waits_held(PG_FUNCTION_ARGS)
+{
+	Portal		portal = GetPortalByName("waits_held");
+	DestReceiver dest = *None_Receiver;
+	sig_atomic_t token;
+
+	require_context(false);
+	token = ActiveExecContextProfile->active_token;
+	if (!PortalIsValid(portal) || !portal->holdStore || portal->queryDesc)
+		elog(ERROR, "expected a materialized held cursor");
+	dest.receiveSlot = check_held_slot;
+	if (PortalRunFetch(portal, FETCH_FORWARD, 1, &dest) != 1)
+		elog(ERROR, "expected a row from the held cursor");
+	require_context(false);
+	if (ActiveExecContextProfile->active_token != token)
+		elog(ERROR, "held cursor did not restore the root tuple token");
+
+	/* PortalRun also reaches RunFromStore, bypassing PortalRunFetch. */
+	(void) PortalRun(portal, 1, false, &dest, &dest, NULL);
+	if (portal->portalPos != 2)
+		elog(ERROR, "expected the second row from the held cursor");
+	require_context(false);
+	if (ActiveExecContextProfile->active_token != token)
+		elog(ERROR, "PortalRun did not restore the root tuple token");
+	PG_RETURN_BOOL(true);
 }

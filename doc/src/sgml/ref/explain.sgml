@@ -361,11 +361,15 @@ ROLLBACK;
      </para>
      <para>
       Observations outside a root node are reported separately for executor
-      run and finish processing. Nested SQL, foreign or pre-existing cursors,
+      run and finish processing. Nested executor calls, SPI plan preparation,
+      cached plan retrieval, execution and cursor opening,
+      foreign or pre-existing cursors,
       and unsupported executor contexts are unknown; their observations remain
       in the denominator instead of being assigned to the outer node.
       Inactive contexts and unavailable identities are also reported
-      separately. Numeric context storage is bounded, and exhaustion is
+      separately. Function work outside these boundaries, including directly
+      evaluated expressions, can remain attributed to the caller.
+      Numeric context storage is bounded, and exhaustion is
       reported. No executor ancestry paths are collected.
      </para>
      <para>

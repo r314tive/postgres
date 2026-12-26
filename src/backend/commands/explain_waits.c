@@ -503,7 +503,7 @@ ExplainWaitPrintSummary(ExplainWaitState *state, ExplainState *es)
 	population = root_population(state);
 	wait_open_group("Wait-Sampling", "Wait Sampling", true, es);
 	ExplainPropertyText("Method", "Self sampling with reservoir retention", es);
-	ExplainPropertyText("Scope", "Serial root execution; nested SQL and foreign cursors are unknown; parallel plans are rejected", es);
+	ExplainPropertyText("Scope", "Serial root execution; nested executor calls, SPI plan operations and foreign cursors are unknown; parallel plans are rejected", es);
 	ExplainPropertyText("Attribution", "Exclusive deepest active root node or non-node Run/Finish phase", es);
 	ExplainPropertyText("Sample Share Basis", "All retained observations in this root capture", es);
 	ExplainPropertyUInteger("Root Execution ID", NULL, state->root_execution_id, es);

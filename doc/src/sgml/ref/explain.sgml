@@ -47,6 +47,7 @@ EXPLAIN [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] <rep
     SUMMARY [ <replaceable class="parameter">boolean</replaceable> ]
     MEMORY [ <replaceable class="parameter">boolean</replaceable> ]
     IO [ <replaceable class="parameter">boolean</replaceable> ]
+    WAITS [ <replaceable class="parameter">boolean</replaceable> ]
     FORMAT { TEXT | XML | JSON | YAML }
 </synopsis>
  </refsynopsisdiv>
@@ -313,6 +314,71 @@ ROLLBACK;
       In text format, only non-zero values are printed.
       This parameter may only be used when <literal>ANALYZE</literal> is also
       enabled.  It defaults to <literal>FALSE</literal>.
+     </para>
+    </listitem>
+   </varlistentry>
+
+   <varlistentry>
+    <term><literal>WAITS</literal></term>
+    <listitem>
+     <para>
+      Sample reported wait events during execution and show their association
+      with plan nodes. This option requires <literal>ANALYZE</literal> and
+      defaults to <literal>FALSE</literal>. Collection covers execution and
+      executor finish processing, excluding initial planning and executor
+      startup. Sampling adds overhead and can affect the execution being
+      observed.
+     </para>
+     <para>
+      The output contains counts and shares of retained observations, not
+      numbers of wait calls or exact wait durations. A single wait can be
+      observed more than once, and a short wait can be missed. An observation
+      with no reported wait event does not measure CPU execution. Sampling
+      uses irregular timer intervals between 0.5 and 1.5 milliseconds. Late
+      delivery can change the observation distribution; schedule resets are
+      reported without treating undelivered timer ticks as observations.
+     </para>
+     <para>
+      The root execution retains at most 8192 observations. Once this capacity is
+      reached, reservoir sampling retains a random subset of the delivered
+      observations across the collection window. This bounds sample storage
+      without ending collection at a fixed duration. The reported observation
+      count and retained count describe different populations when the
+      reservoir is full. Sample shares do not establish unbiased estimates of
+      time occupancy.
+     </para>
+     <para>
+      A sampling failure stops collection and is reported separately.
+      Observations retained before a failure describe an incomplete capture
+      and must not be interpreted as covering the whole execution window.
+     </para>
+     <para>
+      The profile is limited to one serial root execution. Exclusive node
+      counts identify the deepest active node of that root plan, including
+      internal operators while they perform their own work. The output does
+      not include ancestor totals. Counts and shares alongside the displayed
+      plan use all retained observations as their denominator.
+     </para>
+     <para>
+      Observations outside a root node are reported separately for executor
+      run and finish processing. Nested SQL, foreign or pre-existing cursors,
+      and unsupported executor contexts are unknown; their observations remain
+      in the denominator instead of being assigned to the outer node.
+      Inactive contexts and unavailable identities are also reported
+      separately. Numeric context storage is bounded, and exhaustion is
+      reported. No executor ancestry paths are collected.
+     </para>
+     <para>
+      Plans requiring parallel execution are rejected before execution begins.
+      This option does not silently disable parallel planning or replace the
+      selected plan with a serial plan. Worker populations and nested plan
+      nodes are not collected by this version.
+     </para>
+     <para>
+      This implementation does not support Windows or nested
+      <literal>EXPLAIN</literal> commands with <literal>WAITS</literal> enabled.
+      Unsupported executor contexts, including asynchronous execution and
+      EvalPlanQual processing, are identified as unknown.
      </para>
     </listitem>
    </varlistentry>

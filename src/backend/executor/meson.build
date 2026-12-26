@@ -19,6 +19,7 @@ backend_sources += files(
   'execScan.c',
   'execTuples.c',
   'execUtils.c',
+  'execWaitSample.c',
   'functions.c',
   'instrument.c',
   'nodeAgg.c',

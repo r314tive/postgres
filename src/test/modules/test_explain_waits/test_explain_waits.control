@@ -1,0 +1,4 @@
+comment = 'Test support for EXPLAIN wait sampling'
+default_version = '1.0'
+module_pathname = '$libdir/test_explain_waits'
+relocatable = true

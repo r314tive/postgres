@@ -13,6 +13,8 @@
  */
 #include "postgres.h"
 
+#include "commands/explain_waits.h"
+
 #include "access/relscan.h"
 #include "access/xact.h"
 #include "catalog/pg_type.h"
@@ -514,6 +516,10 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
 	SerializeMetrics serializeMetrics = {0};
 
 	Assert(plannedstmt->commandType != CMD_UTILITY);
+	if (es->waits && plannedstmt->parallelModeNeeded)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("EXPLAIN with WAITS requires a serial plan")));
 
 	if (es->analyze && es->timing)
 		instrument_option |= INSTRUMENT_TIMER;
@@ -571,29 +577,49 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
 	if (into)
 		eflags |= GetIntoRelEFlags(into);
 
-	/* call ExecutorStart to prepare the plan for execution */
-	ExecutorStart(queryDesc, eflags);
+	if (es->waits)
+		es->wait_state = ExplainWaitCreate(CurrentMemoryContext, queryDesc);
 
-	/* Execute the plan for statistics if asked for */
-	if (es->analyze)
+	PG_TRY();
 	{
-		ScanDirection dir;
+		/* call ExecutorStart to prepare the plan for execution */
+		ExecutorStart(queryDesc, eflags);
+		if (es->wait_state)
+			ExplainWaitBeginExecution(es->wait_state, queryDesc);
 
-		/* EXPLAIN ANALYZE CREATE TABLE AS WITH NO DATA is weird */
-		if (into && into->skipData)
-			dir = NoMovementScanDirection;
-		else
-			dir = ForwardScanDirection;
+		/* Execute the plan for statistics if asked for */
+		if (es->analyze)
+		{
+			ScanDirection dir;
 
-		/* run the plan */
-		ExecutorRun(queryDesc, dir, 0);
+			/* EXPLAIN ANALYZE CREATE TABLE AS WITH NO DATA is weird */
+			if (into && into->skipData)
+				dir = NoMovementScanDirection;
+			else
+				dir = ForwardScanDirection;
 
-		/* run cleanup too */
-		ExecutorFinish(queryDesc);
+			/* run the plan */
+			ExecutorRun(queryDesc, dir, 0);
 
-		/* We can't run ExecutorEnd 'till we're done printing the stats... */
-		totaltime += elapsed_time(&starttime);
+			/* run cleanup too */
+			ExecutorFinish(queryDesc);
+
+			/* We can't run ExecutorEnd 'till we're done printing the stats... */
+			totaltime += elapsed_time(&starttime);
+		}
+		if (es->wait_state)
+			ExplainWaitStop(es->wait_state);
 	}
+	PG_CATCH();
+	{
+		if (es->wait_state)
+		{
+			ExplainWaitAbort(es->wait_state);
+			es->wait_state = NULL;
+		}
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 
 	/* grab serialization metrics before we destroy the DestReceiver */
 	if (es->serialize != EXPLAIN_SERIALIZE_NONE)
@@ -606,6 +632,8 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
 
 	/* Create textual dump of plan tree */
 	ExplainPrintPlan(es, queryDesc);
+	if (es->wait_state)
+		ExplainWaitPrintSummary(es->wait_state, es);
 
 	/* Show buffer and/or memory usage in planning */
 	if (peek_buffer_usage(es, bufusage) || mem_counters)
@@ -667,6 +695,11 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
 	INSTR_TIME_SET_CURRENT(starttime);
 
 	ExecutorEnd(queryDesc);
+	if (es->wait_state)
+	{
+		ExplainWaitFinish(es->wait_state);
+		es->wait_state = NULL;
+	}
 
 	FreeQueryDesc(queryDesc);
 
@@ -2297,6 +2330,9 @@ ExplainNode(PlanState *planstate, List *ancestors,
 			}
 		}
 	}
+
+	if (es->wait_state)
+		ExplainWaitPrintNode(es->wait_state, planstate, es);
 
 	/* Show buffer/WAL usage */
 	if (es->buffers && planstate->instrument)

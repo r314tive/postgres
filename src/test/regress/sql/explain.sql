@@ -199,3 +199,7 @@ select explain_filter('explain (analyze,buffers off,costs off) select count(*) f
 -- one tuplestore per function
 select explain_filter('explain (analyze,buffers off,costs off) select count(*) from rows from (generate_series(1,2500), generate_series(1,2500)) a(n,m)');
 reset work_mem;
+
+-- WAITS requires actual execution, but its disabled form is harmless.
+EXPLAIN (WAITS) SELECT 1;
+EXPLAIN (ANALYZE, WAITS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT 1;

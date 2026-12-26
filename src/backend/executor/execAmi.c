@@ -12,6 +12,8 @@
  */
 #include "postgres.h"
 
+#include "executor/execContextProfile.h"
+
 #include "access/amapi.h"
 #include "access/htup_details.h"
 #include "catalog/pg_class.h"
@@ -64,6 +66,8 @@
 #include "nodes/pathnodes.h"
 #include "utils/syscache.h"
 
+#include "rescan_internal.h"
+
 static bool IndexSupportsBackwardScan(Oid indexid);
 
 
@@ -76,6 +80,16 @@ static bool IndexSupportsBackwardScan(Oid indexid);
  */
 void
 ExecReScan(PlanState *node)
+{
+	if (unlikely(node->state->es_context_profile != NULL))
+		ExecReScanProfile(node);
+	else
+		ExecReScanImpl(node);
+}
+
+/* Common body for ordinary and profiled rescans. */
+void
+ExecReScanImpl(PlanState *node)
 {
 	/* If collecting timing stats, update them */
 	if (node->instrument)

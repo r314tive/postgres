@@ -14,6 +14,8 @@
 
 #include "postgres.h"
 
+#include "executor/execContextProfile.h"
+
 #include "executor/execAsync.h"
 #include "executor/executor.h"
 #include "executor/instrument.h"
@@ -27,8 +29,32 @@
 /*
  * Asynchronously request a tuple from a designed async-capable node.
  */
+static void ExecAsyncRequest_impl(AsyncRequest *areq);
+
 void
 ExecAsyncRequest(AsyncRequest *areq)
+{
+	ExecContextProfileScope saved;
+
+	if (!(ExecContextProfileGetRequest(areq->requestor->state)))
+	{
+		ExecAsyncRequest_impl(areq);
+		return;
+	}
+	saved = ExecContextProfileEnterUnknown(ExecContextProfileGetRequest(areq->requestor->state), EXEC_CONTEXT_UNSUPPORTED_ASYNC);
+	PG_TRY();
+	{
+		ExecAsyncRequest_impl(areq);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+}
+
+static void
+ExecAsyncRequest_impl(AsyncRequest *areq)
 {
 	if (areq->requestee->chgParam != NULL)	/* something changed? */
 		ExecReScan(areq->requestee);	/* let ReScan handle this */
@@ -63,8 +89,32 @@ ExecAsyncRequest(AsyncRequest *areq)
  *
  * AddWaitEventToSet(set, WL_SOCKET_READABLE, fd, NULL, areq);
  */
+static void ExecAsyncConfigureWait_impl(AsyncRequest *areq);
+
 void
 ExecAsyncConfigureWait(AsyncRequest *areq)
+{
+	ExecContextProfileScope saved;
+
+	if (!(ExecContextProfileGetRequest(areq->requestor->state)))
+	{
+		ExecAsyncConfigureWait_impl(areq);
+		return;
+	}
+	saved = ExecContextProfileEnterUnknown(ExecContextProfileGetRequest(areq->requestor->state), EXEC_CONTEXT_UNSUPPORTED_ASYNC);
+	PG_TRY();
+	{
+		ExecAsyncConfigureWait_impl(areq);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+}
+
+static void
+ExecAsyncConfigureWait_impl(AsyncRequest *areq)
 {
 	/* must provide our own instrumentation support */
 	if (areq->requestee->instrument)
@@ -89,8 +139,32 @@ ExecAsyncConfigureWait(AsyncRequest *areq)
 /*
  * Call the asynchronous node back when a relevant event has occurred.
  */
+static void ExecAsyncNotify_impl(AsyncRequest *areq);
+
 void
 ExecAsyncNotify(AsyncRequest *areq)
+{
+	ExecContextProfileScope saved;
+
+	if (!(ExecContextProfileGetRequest(areq->requestor->state)))
+	{
+		ExecAsyncNotify_impl(areq);
+		return;
+	}
+	saved = ExecContextProfileEnterUnknown(ExecContextProfileGetRequest(areq->requestor->state), EXEC_CONTEXT_UNSUPPORTED_ASYNC);
+	PG_TRY();
+	{
+		ExecAsyncNotify_impl(areq);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+}
+
+static void
+ExecAsyncNotify_impl(AsyncRequest *areq)
 {
 	/* must provide our own instrumentation support */
 	if (areq->requestee->instrument)
@@ -118,8 +192,32 @@ ExecAsyncNotify(AsyncRequest *areq)
 /*
  * Call the requestor back when an asynchronous node has produced a result.
  */
+static void ExecAsyncResponse_impl(AsyncRequest *areq);
+
 void
 ExecAsyncResponse(AsyncRequest *areq)
+{
+	ExecContextProfileScope saved;
+
+	if (!(ExecContextProfileGetRequest(areq->requestor->state)))
+	{
+		ExecAsyncResponse_impl(areq);
+		return;
+	}
+	saved = ExecContextProfileEnterUnknown(ExecContextProfileGetRequest(areq->requestor->state), EXEC_CONTEXT_UNSUPPORTED_ASYNC);
+	PG_TRY();
+	{
+		ExecAsyncResponse_impl(areq);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+}
+
+static void
+ExecAsyncResponse_impl(AsyncRequest *areq)
 {
 	switch (nodeTag(areq->requestor))
 	{

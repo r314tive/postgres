@@ -784,6 +784,8 @@ typedef struct EState
 	 */
 	List	   *es_insert_pending_result_relations;
 	List	   *es_insert_pending_modifytables;
+	/* Optional context for sampled wait reporting. */
+	struct ExecContextProfileState *es_context_profile;
 } EState;
 
 

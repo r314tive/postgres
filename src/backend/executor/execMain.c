@@ -37,6 +37,8 @@
  */
 #include "postgres.h"
 
+#include "executor/execContextProfile.h"
+
 #include "access/sysattr.h"
 #include "access/table.h"
 #include "access/tableam.h"
@@ -76,6 +78,10 @@ ExecutorEnd_hook_type ExecutorEnd_hook = NULL;
 ExecutorCheckPerms_hook_type ExecutorCheckPerms_hook = NULL;
 
 /* decls for local routines only used within this module */
+static pg_noinline void ExecutorFinishNested(QueryDesc *queryDesc);
+static pg_noinline void ExecutorRunNested(QueryDesc *queryDesc,
+										  ScanDirection direction, uint64 count);
+
 static void InitPlan(QueryDesc *queryDesc, int eflags);
 static void CheckValidRowMarkRel(Relation rel, RowMarkType markType);
 static void ExecPostprocessPlan(EState *estate);
@@ -97,6 +103,33 @@ static void ReportNotNullViolationError(ResultRelInfo *resultRelInfo,
 
 /* end of local decls */
 
+
+/* Keep exception frames out of recursive calls that need no new mask. */
+static pg_noinline void
+ExecutorStartProfiled(QueryDesc *queryDesc, int eflags)
+{
+	ExecContextProfileScope saved;
+
+	if (queryDesc == ActiveExecContextProfile->root_query_desc)
+	{
+		saved = ExecContextProfileEnterInactive(ActiveExecContextProfile);
+	}
+	else
+		saved = ExecContextProfileEnterUnknown(ActiveExecContextProfile,
+											 EXEC_CONTEXT_UNSUPPORTED_OTHER);
+	PG_TRY();
+	{
+		if (ExecutorStart_hook)
+			(*ExecutorStart_hook) (queryDesc, eflags);
+		else
+			standard_ExecutorStart(queryDesc, eflags);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+}
 
 /* ----------------------------------------------------------------
  *		ExecutorStart
@@ -133,49 +166,43 @@ ExecutorStart(QueryDesc *queryDesc, int eflags)
 	 */
 	pgstat_report_query_id(queryDesc->plannedstmt->queryId, false);
 
-	if (ExecutorStart_hook)
-		(*ExecutorStart_hook) (queryDesc, eflags);
+	if (ActiveExecContextProfile != NULL &&
+		(queryDesc == ActiveExecContextProfile->root_query_desc ||
+		 ExecContextProfileNeedsMask(EXEC_CONTEXT_UNSUPPORTED_OTHER)))
+		ExecutorStartProfiled(queryDesc, eflags);
 	else
-		standard_ExecutorStart(queryDesc, eflags);
+	{
+		if (ExecutorStart_hook)
+			(*ExecutorStart_hook) (queryDesc, eflags);
+		else
+			standard_ExecutorStart(queryDesc, eflags);
+	}
 }
 
-void
-standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
+static void standard_ExecutorStartSetup_impl(QueryDesc *queryDesc, int eflags);
+
+static pg_noinline void
+standard_ExecutorStartSetupProfiled(QueryDesc *queryDesc, int eflags)
 {
-	EState	   *estate;
+	ExecContextProfileScope saved;
+
+	saved = ExecContextProfileEnterPhase(queryDesc->estate->es_context_profile, EXEC_CONTEXT_PHASE_START);
+	PG_TRY();
+	{
+		standard_ExecutorStartSetup_impl(queryDesc, eflags);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+}
+
+static void
+standard_ExecutorStartSetup_impl(QueryDesc *queryDesc, int eflags)
+{
+	EState *estate = queryDesc->estate;
 	MemoryContext oldcontext;
-
-	/* sanity checks: queryDesc must not be started already */
-	Assert(queryDesc != NULL);
-	Assert(queryDesc->estate == NULL);
-
-	/* caller must ensure the query's snapshot is active */
-	Assert(GetActiveSnapshot() == queryDesc->snapshot);
-
-	/*
-	 * If the transaction is read-only, we need to check if any writes are
-	 * planned to non-temporary tables.  EXPLAIN is considered read-only.
-	 *
-	 * Don't allow writes in parallel mode.  Supporting UPDATE and DELETE
-	 * would require (a) storing the combo CID hash in shared memory, rather
-	 * than synchronizing it just once at the start of parallelism, and (b) an
-	 * alternative to heap_update()'s reliance on xmax for mutual exclusion.
-	 * INSERT may have no such troubles, but we forbid it to simplify the
-	 * checks.
-	 *
-	 * We have lower-level defenses in CommandCounterIncrement and elsewhere
-	 * against performing unsafe operations in parallel mode, but this gives a
-	 * more user-friendly error message.
-	 */
-	if ((XactReadOnly || IsInParallelMode()) &&
-		!(eflags & EXEC_FLAG_EXPLAIN_ONLY))
-		ExecCheckXactReadOnly(queryDesc->plannedstmt);
-
-	/*
-	 * Build EState, switch into per-query memory context for startup.
-	 */
-	estate = CreateExecutorState();
-	queryDesc->estate = estate;
 
 	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
 
@@ -274,6 +301,50 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	MemoryContextSwitchTo(oldcontext);
 }
 
+void
+standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
+{
+	EState	   *estate;
+
+	/* sanity checks: queryDesc must not be started already */
+	Assert(queryDesc != NULL);
+	Assert(queryDesc->estate == NULL);
+
+	/* caller must ensure the query's snapshot is active */
+	Assert(GetActiveSnapshot() == queryDesc->snapshot);
+
+	/*
+	 * If the transaction is read-only, we need to check if any writes are
+	 * planned to non-temporary tables.  EXPLAIN is considered read-only.
+	 *
+	 * Don't allow writes in parallel mode.  Supporting UPDATE and DELETE
+	 * would require (a) storing the combo CID hash in shared memory, rather
+	 * than synchronizing it just once at the start of parallelism, and (b) an
+	 * alternative to heap_update()'s reliance on xmax for mutual exclusion.
+	 * INSERT may have no such troubles, but we forbid it to simplify the
+	 * checks.
+	 *
+	 * We have lower-level defenses in CommandCounterIncrement and elsewhere
+	 * against performing unsafe operations in parallel mode, but this gives a
+	 * more user-friendly error message.
+	 */
+	if ((XactReadOnly || IsInParallelMode()) &&
+		!(eflags & EXEC_FLAG_EXPLAIN_ONLY))
+		ExecCheckXactReadOnly(queryDesc->plannedstmt);
+
+	/*
+	 * Build EState, switch into per-query memory context for startup.
+	 */
+	estate = CreateExecutorState();
+	queryDesc->estate = estate;
+
+	ExecContextProfileInit(queryDesc);
+	if (queryDesc->estate->es_context_profile)
+		standard_ExecutorStartSetupProfiled(queryDesc, eflags);
+	else
+		standard_ExecutorStartSetup_impl(queryDesc, eflags);
+}
+
 /* ----------------------------------------------------------------
  *		ExecutorRun
  *
@@ -308,14 +379,77 @@ void
 ExecutorRun(QueryDesc *queryDesc,
 			ScanDirection direction, uint64 count)
 {
-	if (ExecutorRun_hook)
+	if (ExecContextProfileNeedsMask(EXEC_CONTEXT_UNSUPPORTED_OTHER) &&
+		ExecContextProfileGetRequest(queryDesc->estate) != ActiveExecContextProfile)
+		ExecutorRunNested(queryDesc, direction, count);
+	else if (ExecutorRun_hook)
 		(*ExecutorRun_hook) (queryDesc, direction, count);
 	else
 		standard_ExecutorRun(queryDesc, direction, count);
 }
 
+/* Keep the PG_TRY frame off the unprofiled recursive path. */
+static pg_noinline void
+ExecutorRunNested(QueryDesc *queryDesc,
+				  ScanDirection direction, uint64 count)
+{
+	ExecContextProfileScope saved;
+
+	saved = ExecContextProfileEnterUnknown(ActiveExecContextProfile,
+											 EXEC_CONTEXT_UNSUPPORTED_OTHER);
+	PG_TRY();
+	{
+		if (ExecutorRun_hook)
+			(*ExecutorRun_hook) (queryDesc, direction, count);
+		else
+			standard_ExecutorRun(queryDesc, direction, count);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+}
+
+static void standard_ExecutorRun_impl(QueryDesc *queryDesc,
+					 ScanDirection direction, uint64 count);
+
+static pg_noinline void
+ExecutorRunProfiled(QueryDesc *queryDesc,
+					ScanDirection direction, uint64 count)
+{
+	ExecContextProfileScope saved;
+
+	saved = ExecContextProfileEnterPhase(queryDesc->estate->es_context_profile, EXEC_CONTEXT_PHASE_RUN);
+	PG_TRY();
+	{
+		ExecContextProfileErrorScope scope;
+
+		/* Cover the top node as well as calls nested below it. */
+		ExecContextProfileGuardRun(ExecContextProfileGetRequest(queryDesc->estate),
+								   &scope);
+		standard_ExecutorRun_impl(queryDesc, direction, count);
+		ExecContextProfileRestoreNodeScope(&scope);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+}
+
 void
 standard_ExecutorRun(QueryDesc *queryDesc,
+					 ScanDirection direction, uint64 count)
+{
+	if (queryDesc->estate->es_context_profile)
+		ExecutorRunProfiled(queryDesc, direction, count);
+	else
+		standard_ExecutorRun_impl(queryDesc, direction, count);
+}
+
+static void
+standard_ExecutorRun_impl(QueryDesc *queryDesc,
 					 ScanDirection direction, uint64 count)
 {
 	EState	   *estate;
@@ -416,14 +550,67 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 void
 ExecutorFinish(QueryDesc *queryDesc)
 {
-	if (ExecutorFinish_hook)
+	if (ExecContextProfileNeedsMask(EXEC_CONTEXT_UNSUPPORTED_OTHER) &&
+		ExecContextProfileGetRequest(queryDesc->estate) != ActiveExecContextProfile)
+		ExecutorFinishNested(queryDesc);
+	else if (ExecutorFinish_hook)
 		(*ExecutorFinish_hook) (queryDesc);
 	else
 		standard_ExecutorFinish(queryDesc);
 }
 
+/* AFTER triggers can recursively invoke the executor. */
+static pg_noinline void
+ExecutorFinishNested(QueryDesc *queryDesc)
+{
+	ExecContextProfileScope saved;
+
+	saved = ExecContextProfileEnterUnknown(ActiveExecContextProfile,
+											 EXEC_CONTEXT_UNSUPPORTED_OTHER);
+	PG_TRY();
+	{
+		if (ExecutorFinish_hook)
+			(*ExecutorFinish_hook) (queryDesc);
+		else
+			standard_ExecutorFinish(queryDesc);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+}
+
+static void standard_ExecutorFinish_impl(QueryDesc *queryDesc);
+
+static pg_noinline void
+ExecutorFinishProfiled(QueryDesc *queryDesc)
+{
+	ExecContextProfileScope saved;
+
+	saved = ExecContextProfileEnterPhase(queryDesc->estate->es_context_profile, EXEC_CONTEXT_PHASE_FINISH);
+	PG_TRY();
+	{
+		standard_ExecutorFinish_impl(queryDesc);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+}
+
 void
 standard_ExecutorFinish(QueryDesc *queryDesc)
+{
+	if (queryDesc->estate->es_context_profile)
+		ExecutorFinishProfiled(queryDesc);
+	else
+		standard_ExecutorFinish_impl(queryDesc);
+}
+
+static void
+standard_ExecutorFinish_impl(QueryDesc *queryDesc)
 {
 	EState	   *estate;
 	MemoryContext oldcontext;
@@ -461,6 +648,27 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 	estate->es_finished = true;
 }
 
+static pg_noinline void
+ExecutorEndNested(QueryDesc *queryDesc)
+{
+	ExecContextProfileScope saved;
+
+	saved = ExecContextProfileEnterUnknown(ActiveExecContextProfile,
+											 EXEC_CONTEXT_UNSUPPORTED_OTHER);
+	PG_TRY();
+	{
+		if (ExecutorEnd_hook)
+			(*ExecutorEnd_hook) (queryDesc);
+		else
+			standard_ExecutorEnd(queryDesc);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+}
+
 /* ----------------------------------------------------------------
  *		ExecutorEnd
  *
@@ -476,14 +684,48 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 void
 ExecutorEnd(QueryDesc *queryDesc)
 {
-	if (ExecutorEnd_hook)
-		(*ExecutorEnd_hook) (queryDesc);
+	if (ExecContextProfileNeedsMask(EXEC_CONTEXT_UNSUPPORTED_OTHER) &&
+		ExecContextProfileGetRequest(queryDesc->estate) != ActiveExecContextProfile)
+		ExecutorEndNested(queryDesc);
 	else
-		standard_ExecutorEnd(queryDesc);
+	{
+		if (ExecutorEnd_hook)
+			(*ExecutorEnd_hook) (queryDesc);
+		else
+			standard_ExecutorEnd(queryDesc);
+	}
+}
+
+static void standard_ExecutorEnd_impl(QueryDesc *queryDesc);
+
+static pg_noinline void
+ExecutorEndProfiled(QueryDesc *queryDesc)
+{
+	ExecContextProfileScope saved;
+
+	saved = ExecContextProfileEnterPhase(queryDesc->estate->es_context_profile, EXEC_CONTEXT_PHASE_END);
+	PG_TRY();
+	{
+		standard_ExecutorEnd_impl(queryDesc);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
 }
 
 void
 standard_ExecutorEnd(QueryDesc *queryDesc)
+{
+	if (queryDesc->estate->es_context_profile)
+		ExecutorEndProfiled(queryDesc);
+	else
+		standard_ExecutorEnd_impl(queryDesc);
+}
+
+static void
+standard_ExecutorEnd_impl(QueryDesc *queryDesc)
 {
 	EState	   *estate;
 	MemoryContext oldcontext;
@@ -2712,8 +2954,33 @@ ExecBuildAuxRowMark(ExecRowMark *erm, List *targetlist)
  * Returns a slot containing the new candidate update/delete tuple, or
  * NULL if we determine we shouldn't process the row.
  */
+static TupleTableSlot * EvalPlanQual_impl(EPQState *epqstate, Relation relation,
+			 Index rti, TupleTableSlot *inputslot);
+
 TupleTableSlot *
 EvalPlanQual(EPQState *epqstate, Relation relation,
+			 Index rti, TupleTableSlot *inputslot)
+{
+	ExecContextProfileScope saved;
+	TupleTableSlot * result;
+
+	if (!(ExecContextProfileGetRequest(epqstate->parentestate)))
+		return EvalPlanQual_impl(epqstate, relation, rti, inputslot);
+	saved = ExecContextProfileEnterUnknown(ExecContextProfileGetRequest(epqstate->parentestate), EXEC_CONTEXT_UNSUPPORTED_EPQ);
+	PG_TRY();
+	{
+		result = EvalPlanQual_impl(epqstate, relation, rti, inputslot);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+	return result;
+}
+
+static TupleTableSlot *
+EvalPlanQual_impl(EPQState *epqstate, Relation relation,
 			 Index rti, TupleTableSlot *inputslot)
 {
 	TupleTableSlot *slot;
@@ -2839,8 +3106,33 @@ EvalPlanQualSetPlan(EPQState *epqstate, Plan *subplan, List *auxrowmarks)
  * Note this only requires EvalPlanQualInit() to have been called,
  * EvalPlanQualBegin() is not necessary.
  */
+static TupleTableSlot * EvalPlanQualSlot_impl(EPQState *epqstate,
+				 Relation relation, Index rti);
+
 TupleTableSlot *
 EvalPlanQualSlot(EPQState *epqstate,
+				 Relation relation, Index rti)
+{
+	ExecContextProfileScope saved;
+	TupleTableSlot * result;
+
+	if (!(ExecContextProfileGetRequest(epqstate->parentestate)))
+		return EvalPlanQualSlot_impl(epqstate, relation, rti);
+	saved = ExecContextProfileEnterUnknown(ExecContextProfileGetRequest(epqstate->parentestate), EXEC_CONTEXT_UNSUPPORTED_EPQ);
+	PG_TRY();
+	{
+		result = EvalPlanQualSlot_impl(epqstate, relation, rti);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+	return result;
+}
+
+static TupleTableSlot *
+EvalPlanQualSlot_impl(EPQState *epqstate,
 				 Relation relation, Index rti)
 {
 	TupleTableSlot **slot;
@@ -2867,8 +3159,31 @@ EvalPlanQualSlot(EPQState *epqstate,
  * been set to contain the current result row (top-level row) that we need to
  * recheck.  Returns true if a substitution tuple was found, false if not.
  */
+static bool EvalPlanQualFetchRowMark_impl(EPQState *epqstate, Index rti, TupleTableSlot *slot);
+
 bool
 EvalPlanQualFetchRowMark(EPQState *epqstate, Index rti, TupleTableSlot *slot)
+{
+	ExecContextProfileScope saved;
+	bool result;
+
+	if (!(ExecContextProfileGetRequest(epqstate->parentestate)))
+		return EvalPlanQualFetchRowMark_impl(epqstate, rti, slot);
+	saved = ExecContextProfileEnterUnknown(ExecContextProfileGetRequest(epqstate->parentestate), EXEC_CONTEXT_UNSUPPORTED_EPQ);
+	PG_TRY();
+	{
+		result = EvalPlanQualFetchRowMark_impl(epqstate, rti, slot);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+	return result;
+}
+
+static bool
+EvalPlanQualFetchRowMark_impl(EPQState *epqstate, Index rti, TupleTableSlot *slot)
 {
 	ExecAuxRowMark *earm = epqstate->relsubs_rowmark[rti - 1];
 	ExecRowMark *erm;
@@ -2978,8 +3293,31 @@ EvalPlanQualFetchRowMark(EPQState *epqstate, Index rti, TupleTableSlot *slot)
  *
  * (In practice, there should never be more than one row...)
  */
+static TupleTableSlot * EvalPlanQualNext_impl(EPQState *epqstate);
+
 TupleTableSlot *
 EvalPlanQualNext(EPQState *epqstate)
+{
+	ExecContextProfileScope saved;
+	TupleTableSlot * result;
+
+	if (!(ExecContextProfileGetRequest(epqstate->parentestate)))
+		return EvalPlanQualNext_impl(epqstate);
+	saved = ExecContextProfileEnterUnknown(ExecContextProfileGetRequest(epqstate->parentestate), EXEC_CONTEXT_UNSUPPORTED_EPQ);
+	PG_TRY();
+	{
+		result = EvalPlanQualNext_impl(epqstate);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+	return result;
+}
+
+static TupleTableSlot *
+EvalPlanQualNext_impl(EPQState *epqstate)
 {
 	MemoryContext oldcontext;
 	TupleTableSlot *slot;
@@ -2994,8 +3332,32 @@ EvalPlanQualNext(EPQState *epqstate)
 /*
  * Initialize or reset an EvalPlanQual state tree
  */
+static void EvalPlanQualBegin_impl(EPQState *epqstate);
+
 void
 EvalPlanQualBegin(EPQState *epqstate)
+{
+	ExecContextProfileScope saved;
+
+	if (!(ExecContextProfileGetRequest(epqstate->parentestate)))
+	{
+		EvalPlanQualBegin_impl(epqstate);
+		return;
+	}
+	saved = ExecContextProfileEnterUnknown(ExecContextProfileGetRequest(epqstate->parentestate), EXEC_CONTEXT_UNSUPPORTED_EPQ);
+	PG_TRY();
+	{
+		EvalPlanQualBegin_impl(epqstate);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+}
+
+static void
+EvalPlanQualBegin_impl(EPQState *epqstate)
 {
 	EState	   *parentestate = epqstate->parentestate;
 	EState	   *recheckestate = epqstate->recheckestate;
@@ -3061,8 +3423,32 @@ EvalPlanQualBegin(EPQState *epqstate)
  * This is a cut-down version of ExecutorStart(): we copy some state from
  * the top-level estate rather than initializing it fresh.
  */
+static void EvalPlanQualStart_impl(EPQState *epqstate, Plan *planTree);
+
 static void
 EvalPlanQualStart(EPQState *epqstate, Plan *planTree)
+{
+	ExecContextProfileScope saved;
+
+	if (!(ExecContextProfileGetRequest(epqstate->parentestate)))
+	{
+		EvalPlanQualStart_impl(epqstate, planTree);
+		return;
+	}
+	saved = ExecContextProfileEnterUnknown(ExecContextProfileGetRequest(epqstate->parentestate), EXEC_CONTEXT_UNSUPPORTED_EPQ);
+	PG_TRY();
+	{
+		EvalPlanQualStart_impl(epqstate, planTree);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+}
+
+static void
+EvalPlanQualStart_impl(EPQState *epqstate, Plan *planTree)
 {
 	EState	   *parentestate = epqstate->parentestate;
 	Index		rtsize = parentestate->es_range_table_size;
@@ -3247,8 +3633,32 @@ EvalPlanQualStart(EPQState *epqstate, Plan *planTree)
  * shared.  (There probably shouldn't be any of the latter, but just in
  * case...)
  */
+static void EvalPlanQualEnd_impl(EPQState *epqstate);
+
 void
 EvalPlanQualEnd(EPQState *epqstate)
+{
+	ExecContextProfileScope saved;
+
+	if (!(epqstate->recheckestate && ExecContextProfileGetRequest(epqstate->parentestate)))
+	{
+		EvalPlanQualEnd_impl(epqstate);
+		return;
+	}
+	saved = ExecContextProfileEnterUnknown(ExecContextProfileGetRequest(epqstate->parentestate), EXEC_CONTEXT_UNSUPPORTED_EPQ);
+	PG_TRY();
+	{
+		EvalPlanQualEnd_impl(epqstate);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+}
+
+static void
+EvalPlanQualEnd_impl(EPQState *epqstate)
 {
 	EState	   *estate = epqstate->recheckestate;
 	Index		rtsize;

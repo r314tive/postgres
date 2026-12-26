@@ -16,6 +16,8 @@
  */
 #include "postgres.h"
 
+#include "executor/execContextProfile.h"
+
 #include "access/reloptions.h"
 #include "access/twophase.h"
 #include "access/xact.h"
@@ -72,6 +74,14 @@ ProcessUtility_hook_type ProcessUtility_hook = NULL;
 
 /* local function declarations */
 static int	ClassifyUtilityCommandAsReadOnly(Node *parsetree);
+static pg_noinline void ProcessUtilityProfiled(PlannedStmt *pstmt,
+											   const char *queryString,
+											   bool readOnlyTree,
+											   ProcessUtilityContext context,
+											   ParamListInfo params,
+											   QueryEnvironment *queryEnv,
+											   DestReceiver *dest,
+											   QueryCompletion *qc);
 static void ProcessUtilitySlow(ParseState *pstate,
 							   PlannedStmt *pstmt,
 							   const char *queryString,
@@ -517,7 +527,10 @@ ProcessUtility(PlannedStmt *pstmt,
 	 * control when ProcessUtility is called.  Such a plugin would normally
 	 * call standard_ProcessUtility().
 	 */
-	if (ProcessUtility_hook)
+	if (ExecContextProfileNeedsMask(EXEC_CONTEXT_UNSUPPORTED_UTILITY))
+		ProcessUtilityProfiled(pstmt, queryString, readOnlyTree,
+							   context, params, queryEnv, dest, qc);
+	else if (ProcessUtility_hook)
 		(*ProcessUtility_hook) (pstmt, queryString, readOnlyTree,
 								context, params, queryEnv,
 								dest, qc);
@@ -525,6 +538,39 @@ ProcessUtility(PlannedStmt *pstmt,
 		standard_ProcessUtility(pstmt, queryString, readOnlyTree,
 								context, params, queryEnv,
 								dest, qc);
+}
+
+/* Keep the exception frame out of ordinary recursive CALLs. */
+static pg_noinline void
+ProcessUtilityProfiled(PlannedStmt *pstmt,
+					   const char *queryString,
+					   bool readOnlyTree,
+					   ProcessUtilityContext context,
+					   ParamListInfo params,
+					   QueryEnvironment *queryEnv,
+					   DestReceiver *dest,
+					   QueryCompletion *qc)
+{
+	ExecContextProfileScope saved =
+		ExecContextProfileEnterUnknown(ActiveExecContextProfile,
+											   EXEC_CONTEXT_UNSUPPORTED_UTILITY);
+
+	PG_TRY();
+	{
+		if (ProcessUtility_hook)
+			(*ProcessUtility_hook) (pstmt, queryString, readOnlyTree,
+									context, params, queryEnv,
+									dest, qc);
+		else
+			standard_ProcessUtility(pstmt, queryString, readOnlyTree,
+									context, params, queryEnv,
+									dest, qc);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
 }
 
 /*

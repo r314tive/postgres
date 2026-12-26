@@ -72,6 +72,7 @@
 
 #include "access/xact.h"
 #include "common/ip.h"
+#include "executor/execContextProfile.h"
 #include "libpq/libpq.h"
 #include "libpq/pqformat.h"
 #include "mb/pg_wchar.h"
@@ -2209,7 +2210,11 @@ pg_re_throw(void)
 {
 	/* If possible, throw the error to the next outer setjmp handler */
 	if (PG_exception_stack != NULL)
+	{
+		/* Restore profiling scopes before abandoning their stack frames. */
+		ExecContextProfileUnwind(PG_exception_stack);
 		siglongjmp(*PG_exception_stack, 1);
+	}
 	else
 	{
 		/*

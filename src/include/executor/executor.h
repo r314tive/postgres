@@ -312,6 +312,9 @@ extern void ExecSetTupleBound(int64 tuples_needed, PlanState *child_node);
  */
 extern TupleTableSlot *ExecProcNodeInstr(PlanState *node);
 
+/* Implemented beside the context helpers to allow inlining without LTO. */
+extern TupleTableSlot *ExecProcNodeProfile(PlanState *node);
+
 
 /* ----------------------------------------------------------------
  *		ExecProcNode

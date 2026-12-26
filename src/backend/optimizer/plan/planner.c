@@ -15,6 +15,8 @@
 
 #include "postgres.h"
 
+#include "executor/execContextProfile.h"
+
 #include <limits.h>
 #include <math.h>
 
@@ -341,12 +343,36 @@ planner(Query *parse, const char *query_string, int cursorOptions,
 {
 	PlannedStmt *result;
 
-	if (planner_hook)
-		result = (*planner_hook) (parse, query_string, cursorOptions,
-								  boundParams, es);
+	if (ActiveExecContextProfile != NULL)
+	{
+		ExecContextProfileScope saved =
+			ExecContextProfileEnterUnknown(ActiveExecContextProfile,
+												   EXEC_CONTEXT_UNSUPPORTED_PLANNING);
+
+		PG_TRY();
+		{
+			if (planner_hook)
+				result = (*planner_hook) (parse, query_string, cursorOptions,
+										  boundParams, es);
+			else
+				result = standard_planner(parse, query_string, cursorOptions,
+										  boundParams, es);
+		}
+		PG_FINALLY();
+		{
+			ExecContextProfileRestore(saved);
+		}
+		PG_END_TRY();
+	}
 	else
-		result = standard_planner(parse, query_string, cursorOptions,
-								  boundParams, es);
+	{
+		if (planner_hook)
+			result = (*planner_hook) (parse, query_string, cursorOptions,
+									  boundParams, es);
+		else
+			result = standard_planner(parse, query_string, cursorOptions,
+									  boundParams, es);
+	}
 
 	pgstat_report_plan_id(result->planId, false);
 

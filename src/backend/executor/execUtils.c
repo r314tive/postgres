@@ -107,6 +107,7 @@ CreateExecutorState(void)
 	oldcontext = MemoryContextSwitchTo(qcontext);
 
 	estate = makeNode(EState);
+	estate->es_context_profile = NULL;
 
 	/*
 	 * Initialize all fields of the Executor State structure

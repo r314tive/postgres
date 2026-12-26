@@ -72,6 +72,8 @@
  */
 #include "postgres.h"
 
+#include "executor/execContextProfile.h"
+
 #include "executor/executor.h"
 #include "executor/instrument.h"
 #include "executor/nodeAgg.h"
@@ -157,6 +159,9 @@ ExecInitNode(Plan *node, EState *estate, int eflags)
 	 * stack isn't overrun while initializing the node tree.
 	 */
 	check_stack_depth();
+
+	if (estate->es_context_profile)
+		ExecContextProfileRegisterNode(estate, node);
 
 	switch (nodeTag(node))
 	{
@@ -461,13 +466,16 @@ ExecProcNodeFirst(PlanState *node)
 	 * does instrumentation.  Otherwise we can dispense with all wrappers and
 	 * have ExecProcNode() directly call the relevant function from now on.
 	 */
-	if (node->instrument)
+	if (node->state->es_context_profile)
+		node->ExecProcNode = ExecProcNodeProfile;
+	else if (node->instrument)
 		node->ExecProcNode = ExecProcNodeInstr;
 	else
 		node->ExecProcNode = node->ExecProcNodeReal;
 
 	return node->ExecProcNode(node);
 }
+
 
 
 
@@ -484,8 +492,31 @@ ExecProcNodeFirst(PlanState *node)
  * function must provide its own instrumentation support.
  * ----------------------------------------------------------------
  */
+static Node * MultiExecProcNode_impl(PlanState *node);
+
 Node *
 MultiExecProcNode(PlanState *node)
+{
+	ExecContextProfileScope saved;
+	Node * result;
+
+	if (!(node->state->es_context_profile))
+		return MultiExecProcNode_impl(node);
+	saved = ExecContextProfileEnterNode(node, EXEC_CONTEXT_PHASE_MULTI);
+	PG_TRY();
+	{
+		result = MultiExecProcNode_impl(node);
+	}
+	PG_FINALLY();
+	{
+		ExecContextProfileRestore(saved);
+	}
+	PG_END_TRY();
+	return result;
+}
+
+static Node *
+MultiExecProcNode_impl(PlanState *node)
 {
 	Node	   *result;
 

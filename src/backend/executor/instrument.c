@@ -22,6 +22,8 @@
 #include "portability/instr_time.h"
 #include "utils/guc_hooks.h"
 
+#include "instrument_internal.h"
+
 BufferUsage pgBufferUsage;
 static BufferUsage save_pgBufferUsage;
 WalUsage	pgWalUsage;
@@ -52,52 +54,9 @@ InstrInitOptions(Instrumentation *instr, int instrument_options)
 inline void
 InstrStart(Instrumentation *instr)
 {
-	if (instr->need_timer)
-	{
-		if (!INSTR_TIME_IS_ZERO(instr->starttime))
-			elog(ERROR, "InstrStart called twice in a row");
-		else
-			INSTR_TIME_SET_CURRENT_FAST(instr->starttime);
-	}
-
-	/* save buffer usage totals at start, if needed */
-	if (instr->need_bufusage)
-		instr->bufusage_start = pgBufferUsage;
-
-	if (instr->need_walusage)
-		instr->walusage_start = pgWalUsage;
+	InstrStartInline(instr);
 }
 
-/*
- * Helper for InstrStop() and InstrStopNode(), to avoid code duplication
- * despite slightly different needs about how time is accumulated.
- */
-static inline void
-InstrStopCommon(Instrumentation *instr, instr_time *accum_time)
-{
-	instr_time	endtime;
-
-	/* update the time only if the timer was requested */
-	if (instr->need_timer)
-	{
-		if (INSTR_TIME_IS_ZERO(instr->starttime))
-			elog(ERROR, "InstrStop called without start");
-
-		INSTR_TIME_SET_CURRENT_FAST(endtime);
-		INSTR_TIME_ACCUM_DIFF(*accum_time, endtime, instr->starttime);
-
-		INSTR_TIME_SET_ZERO(instr->starttime);
-	}
-
-	/* Add delta of buffer usage since InstrStart to the totals */
-	if (instr->need_bufusage)
-		BufferUsageAccumDiff(&instr->bufusage,
-							 &pgBufferUsage, &instr->bufusage_start);
-
-	if (instr->need_walusage)
-		WalUsageAccumDiff(&instr->walusage,
-						  &pgWalUsage, &instr->walusage_start);
-}
 
 void
 InstrStop(Instrumentation *instr)
@@ -138,35 +97,7 @@ InstrStartNode(NodeInstrumentation *instr)
 inline void
 InstrStopNode(NodeInstrumentation *instr, double nTuples)
 {
-	double		save_tuplecount = instr->tuplecount;
-
-	/* count the returned tuples */
-	instr->tuplecount += nTuples;
-
-	/*
-	 * Note that in contrast to InstrStop() the time is accumulated into
-	 * NodeInstrumentation->counter, with total only getting updated in
-	 * InstrEndLoop.  We need the separate counter variable because we need to
-	 * calculate start-up time for the first tuple in each cycle, and then
-	 * accumulate it together.
-	 */
-	InstrStopCommon(&instr->instr, &instr->counter);
-
-	/* Is this the first tuple of this cycle? */
-	if (!instr->running)
-	{
-		instr->running = true;
-		instr->firsttuple = instr->counter;
-	}
-	else
-	{
-		/*
-		 * In async mode, if the plan node hadn't emitted any tuples before,
-		 * this might be the first tuple
-		 */
-		if (instr->async_mode && save_tuplecount < 1.0)
-			instr->firsttuple = instr->counter;
-	}
+	InstrStopNodeInline(instr, nTuples);
 }
 
 /*
@@ -174,21 +105,13 @@ InstrStopNode(NodeInstrumentation *instr, double nTuples)
  * this a separate function, we avoid overhead in the normal case where
  * no instrumentation is wanted.
  *
- * This is implemented in instrument.c as all the functions it calls directly
- * are here, allowing them to be inlined even when not using LTO.
+ * The shared private implementation also serves the profiling wrapper,
+ * without an additional instrumentation wrapper call.
  */
 TupleTableSlot *
 ExecProcNodeInstr(PlanState *node)
 {
-	TupleTableSlot *result;
-
-	InstrStartNode(node->instrument);
-
-	result = node->ExecProcNodeReal(node);
-
-	InstrStopNode(node->instrument, TupIsNull(result) ? 0.0 : 1.0);
-
-	return result;
+	return ExecProcNodeInstrInline(node);
 }
 
 /* Update tuple count */
@@ -328,28 +251,7 @@ BufferUsageAccumDiff(BufferUsage *dst,
 					 const BufferUsage *add,
 					 const BufferUsage *sub)
 {
-	dst->shared_blks_hit += add->shared_blks_hit - sub->shared_blks_hit;
-	dst->shared_blks_read += add->shared_blks_read - sub->shared_blks_read;
-	dst->shared_blks_dirtied += add->shared_blks_dirtied - sub->shared_blks_dirtied;
-	dst->shared_blks_written += add->shared_blks_written - sub->shared_blks_written;
-	dst->local_blks_hit += add->local_blks_hit - sub->local_blks_hit;
-	dst->local_blks_read += add->local_blks_read - sub->local_blks_read;
-	dst->local_blks_dirtied += add->local_blks_dirtied - sub->local_blks_dirtied;
-	dst->local_blks_written += add->local_blks_written - sub->local_blks_written;
-	dst->temp_blks_read += add->temp_blks_read - sub->temp_blks_read;
-	dst->temp_blks_written += add->temp_blks_written - sub->temp_blks_written;
-	INSTR_TIME_ACCUM_DIFF(dst->shared_blk_read_time,
-						  add->shared_blk_read_time, sub->shared_blk_read_time);
-	INSTR_TIME_ACCUM_DIFF(dst->shared_blk_write_time,
-						  add->shared_blk_write_time, sub->shared_blk_write_time);
-	INSTR_TIME_ACCUM_DIFF(dst->local_blk_read_time,
-						  add->local_blk_read_time, sub->local_blk_read_time);
-	INSTR_TIME_ACCUM_DIFF(dst->local_blk_write_time,
-						  add->local_blk_write_time, sub->local_blk_write_time);
-	INSTR_TIME_ACCUM_DIFF(dst->temp_blk_read_time,
-						  add->temp_blk_read_time, sub->temp_blk_read_time);
-	INSTR_TIME_ACCUM_DIFF(dst->temp_blk_write_time,
-						  add->temp_blk_write_time, sub->temp_blk_write_time);
+	BufferUsageAccumDiffInline(dst, add, sub);
 }
 
 /* helper functions for WAL usage accumulation */
@@ -366,11 +268,7 @@ WalUsageAdd(WalUsage *dst, WalUsage *add)
 inline void
 WalUsageAccumDiff(WalUsage *dst, const WalUsage *add, const WalUsage *sub)
 {
-	dst->wal_bytes += add->wal_bytes - sub->wal_bytes;
-	dst->wal_records += add->wal_records - sub->wal_records;
-	dst->wal_fpi += add->wal_fpi - sub->wal_fpi;
-	dst->wal_fpi_bytes += add->wal_fpi_bytes - sub->wal_fpi_bytes;
-	dst->wal_buffers_full += add->wal_buffers_full - sub->wal_buffers_full;
+	WalUsageAccumDiffInline(dst, add, sub);
 }
 
 /* GUC hooks for timing_clock_source */

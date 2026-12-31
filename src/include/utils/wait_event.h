@@ -22,6 +22,34 @@ extern void pgstat_reset_wait_event_storage(void);
 
 extern PGDLLIMPORT uint32 *my_wait_event_info;
 
+#if !defined(FRONTEND) && !defined(S_LOCK_TEST)
+extern PGDLLIMPORT uint64 *obs_slot;
+static inline void
+obs_event(uint32 code)
+{
+	uint64     *slot = obs_slot;
+
+	if (unlikely(slot != NULL))
+	{
+		/* One writer, one self-contained sample. No other location is
+		 * published by this word. Keep the control messages strongly ordered. */
+		uint64      old;
+		uint64      value;
+
+		/* Keep the compiler from moving work across this report. */
+		__atomic_signal_fence(__ATOMIC_SEQ_CST);
+		old = __atomic_load_n(slot, __ATOMIC_RELAXED);
+		value = ((uint64) code << 32) | (uint32) old;
+		if (likely(value != old))
+			__atomic_store_n(slot, value, __ATOMIC_RELAXED);
+		__atomic_signal_fence(__ATOMIC_SEQ_CST);
+	}
+}
+#else
+#define obs_event(x) ((void) 0)
+#endif
+
+
 
 /*
  * Wait Events - Extension, InjectionPoint
@@ -71,6 +99,7 @@ pgstat_report_wait_start(uint32 wait_event_info)
 	 * four-bytes, updates are atomic.
 	 */
 	*(volatile uint32 *) my_wait_event_info = wait_event_info;
+	obs_event(wait_event_info);
 }
 
 /* ----------
@@ -84,6 +113,7 @@ pgstat_report_wait_end(void)
 {
 	/* see pgstat_report_wait_start() */
 	*(volatile uint32 *) my_wait_event_info = 0;
+	obs_event(0);
 }
 
 

@@ -11,6 +11,7 @@
  */
 #include "postgres.h"
 
+
 #include "access/parallel.h"
 #include "commands/explain_format.h"
 #include "commands/explain_state.h"
@@ -111,7 +112,7 @@ wait_hash(const char *name, Size keysize, Size entrysize, MemoryContext context)
 
 static void
 count_bucket(WaitPopulation *population, const WaitNodeKey *key,
-			 WaitCounts *counts, uint32 wait_event)
+			 WaitCounts *counts, uint32 wait_event, uint32 weight)
 {
 	WaitCountKey countkey;
 	WaitCountEntry *count;
@@ -128,13 +129,13 @@ count_bucket(WaitPopulation *population, const WaitNodeKey *key,
 		counts->events = count;
 		counts->event_count++;
 	}
-	counts->exclusive++;
-	count->exclusive++;
+	counts->exclusive += weight;
+	count->exclusive += weight;
 }
 
 static void
 count_node(WaitPopulation *population,
-		   const ExecContextProfileDescriptor *descriptor, uint32 wait_event)
+		   const ExecContextProfileDescriptor *descriptor, uint32 wait_event, uint32 weight)
 {
 	WaitNodeKey key;
 	WaitNodeEntry *node;
@@ -146,28 +147,28 @@ count_node(WaitPopulation *population,
 	node = hash_search(population->nodes, &key, HASH_ENTER, &found);
 	if (!found)
 		memset(&node->counts, 0, sizeof(node->counts));
-	count_bucket(population, &key, &node->counts, wait_event);
-	population->node_samples++;
+	count_bucket(population, &key, &node->counts, wait_event, weight);
+	population->node_samples += weight;
 }
 
 static void
 count_phase(WaitPopulation *population, ExecContextProfilePhase phase,
-			uint32 wait_event)
+			uint32 wait_event, uint32 weight)
 {
 	WaitNodeKey key;
 
 	/* Execution zero is reserved here for non-node phase event buckets. */
 	memset(&key, 0, sizeof(key));
 	key.node_id = phase;
-	count_bucket(population, &key, &population->phases[phase], wait_event);
-	population->phase_samples++;
+	count_bucket(population, &key, &population->phases[phase], wait_event, weight);
+	population->phase_samples += weight;
 }
 
 /* No signal handler reads these tables. Aggregate only stopped scalar tokens. */
 static WaitPopulation *
 aggregate_population(MemoryContext context, ExecContextProfileRequest *request,
 					 uint64 root_execution_id,
-					 const ExecWaitSample *samples, uint32 retained)
+					 const ExecWaitSample *samples, uint32 rows, uint32 retained)
 {
 	WaitPopulation *population;
 
@@ -180,31 +181,38 @@ aggregate_population(MemoryContext context, ExecContextProfileRequest *request,
 								   sizeof(WaitCountEntry), context);
 	population->events = wait_hash("EXPLAIN wait events", sizeof(uint32),
 								   sizeof(WaitEventEntry), context);
-	for (uint32 i = 0; i < retained; i++)
+	for (uint32 i = 0; i < rows; i++)
 	{
 		const ExecWaitSample *sample = &samples[i];
 		uint32		token = sample->context;
+		uint32		weight = 1;
 		const ExecContextProfileDescriptor *descriptor;
 		WaitEventEntry *event;
 		bool		found;
 
+		/* STOP verified the sum before exposing these rows. */
+		if (rows < retained)
+		{
+			weight = (token >> 16) + 1U;
+			token &= 0xffffU;
+		}
 		event = hash_search(population->events, &sample->wait_event, HASH_ENTER, &found);
 		if (!found)
 			event->count = 0;
-		event->count++;
+		event->count += weight;
 		if (token == EXEC_CONTEXT_TOKEN_INACTIVE)
 		{
-			population->inactive++;
+			population->inactive += weight;
 			continue;
 		}
 		if (token == EXEC_CONTEXT_TOKEN_UNKNOWN)
 		{
-			population->unknown++;
+			population->unknown += weight;
 			continue;
 		}
 		if (token > request->used)
 		{
-			population->unavailable++;
+			population->unavailable += weight;
 			continue;
 		}
 		descriptor = &request->descriptors[token];
@@ -212,18 +220,18 @@ aggregate_population(MemoryContext context, ExecContextProfileRequest *request,
 			descriptor->execution_id != root_execution_id)
 		{
 			/* Never infer a parent from a foreign or malformed identity. */
-			population->unavailable++;
+			population->unavailable += weight;
 			continue;
 		}
 		if (node_descriptor(descriptor))
-			count_node(population, descriptor, sample->wait_event);
+			count_node(population, descriptor, sample->wait_event, weight);
 		else if (descriptor->node_tag == T_Invalid &&
 				 descriptor->plan_node_id == 0 &&
 				 (descriptor->phase == EXEC_CONTEXT_PHASE_RUN ||
 				  descriptor->phase == EXEC_CONTEXT_PHASE_FINISH))
-			count_phase(population, descriptor->phase, sample->wait_event);
+			count_phase(population, descriptor->phase, sample->wait_event, weight);
 		else
-			population->unavailable++;
+			population->unavailable += weight;
 	}
 	Assert(population->node_samples + population->phase_samples +
 		   population->unknown + population->inactive + population->unavailable == retained);
@@ -324,9 +332,15 @@ root_population(ExplainWaitState *state)
 {
 	Assert(state->stopped && state->sampler != NULL);
 	if (state->population == NULL)
+	{
+		const ExecWaitSample *samples;
+		uint32		rows;
+
+		samples = ExecWaitSamplerGetRows(state->sampler, &rows);
 		state->population = aggregate_population(state->arena, state->request,
-			state->root_execution_id, ExecWaitSamplerGetSamples(state->sampler),
+			state->root_execution_id, samples, rows,
 			ExecWaitSamplerGetRetained(state->sampler));
+	}
 	return state->population;
 }
 
@@ -502,7 +516,7 @@ ExplainWaitPrintSummary(ExplainWaitState *state, ExplainState *es)
 		return;
 	population = root_population(state);
 	wait_open_group("Wait-Sampling", "Wait Sampling", true, es);
-	ExplainPropertyText("Method", "Self sampling with reservoir retention", es);
+	ExplainPropertyText("Method", "External sampling with reservoir retention", es);
 	ExplainPropertyText("Scope", "Serial root execution; nested executor calls, SPI plan operations and foreign cursors are unknown; parallel plans are rejected", es);
 	ExplainPropertyText("Attribution", "Exclusive deepest active root node or non-node Run/Finish phase", es);
 	ExplainPropertyText("Sample Share Basis", "All retained observations in this root capture", es);

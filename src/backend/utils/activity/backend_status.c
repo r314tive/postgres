@@ -10,6 +10,7 @@
  * ----------
  */
 #include "postgres.h"
+#include "utils/wait_event.h"
 
 #include "access/xact.h"
 #include "libpq/libpq-be.h"
@@ -567,6 +568,7 @@ pgstat_report_activity(BackendState state, const char *cmd_str)
 			beentry->st_query_id = INT64CONST(0);
 			beentry->st_plan_id = INT64CONST(0);
 			proc->wait_event_info = 0;
+			obs_event(0);
 			PGSTAT_END_WRITE_ACTIVITY(beentry);
 		}
 		return;

@@ -7,13 +7,14 @@
 #include "nodes/execnodes.h"
 #include "port/atomics.h"
 #include "utils/memutils.h"
+#include "utils/wait_event.h"
 
 #include "instrument_internal.h"
 #include "rescan_internal.h"
 
 ExecContextProfileRequest *ActiveExecContextProfile = NULL;
 
-/* Mainline-only ERROR chain; signal sampling reads only the scalar token. */
+/* Only the executor follows this ERROR chain. */
 static ExecContextProfileErrorScope *error_scopes;
 
 /*
@@ -24,6 +25,71 @@ static ExecContextProfileErrorScope *error_scopes;
  */
 static ExecContextProfileRequest *live_requests;
 static uint64 last_request_id;
+
+/* No caller retains the mapped address across executor callbacks. */
+static ExecContextProfileRequest *publishing;
+
+static inline uint64
+context_pair(sig_atomic_t token)
+{
+	uint32      code = *(volatile uint32 *) my_wait_event_info;
+
+	return ((uint64) code << 32) | (uint32) token;
+}
+
+/*
+ * Transition of one self-contained object. An observer can see either
+ * complete pair across a transition. It never follows a pointer from it.
+ * Retain strong ordering at the capture boundaries in the sampler.
+ */
+static inline void
+publish_context(ExecContextProfileRequest *request, sig_atomic_t token)
+{
+	__atomic_store_n(request->pair, context_pair(token), __ATOMIC_RELAXED);
+}
+
+/*
+ * Slow scope operations can form long runs of UNKNOWN.  Repeated masks
+ * still have separate nesting depth.  Elide only identical complete words.
+ * On the ordinary tuple path successive owners are typically distinct.
+ */
+static inline void
+publish_scope(ExecContextProfileRequest *request, sig_atomic_t token)
+{
+	uint64		value = context_pair(token);
+
+	if (__atomic_load_n(request->pair, __ATOMIC_RELAXED) != value)
+		__atomic_store_n(request->pair, value, __ATOMIC_RELAXED);
+}
+
+void
+ExecContextProfileStartPublishing(ExecContextProfileRequest *request, uint64 *slot)
+{
+	Assert(publishing == NULL && obs_slot == NULL);
+	Assert(request->pair == &request->local_pair);
+	__atomic_store_n(slot, context_pair(ExecContextProfileCurrentToken(request)),
+					 __ATOMIC_SEQ_CST);
+	request->pair = slot;
+	publishing = request;
+	obs_slot = slot;
+}
+
+/* Return ownership to the request before the mapping can be recycled. */
+static inline void
+use_local_pair(ExecContextProfileRequest *request)
+{
+	request->local_pair = __atomic_load_n(request->pair, __ATOMIC_RELAXED);
+	request->pair = &request->local_pair;
+	publishing = NULL;
+}
+
+void
+ExecContextProfileStopPublishing(void)
+{
+	obs_slot = NULL;
+	if (publishing != NULL)
+		use_local_pair(publishing);
+}
 
 /* Zero is unregistered; one invalidates all phases; otherwise a phase base. */
 typedef sig_atomic_t ExecContextNodeTokens;
@@ -68,7 +134,9 @@ unlink_state(void *arg)
 void
 ExecContextProfileDetach(ExecContextProfileRequest *request)
 {
-	request->active_token = EXEC_CONTEXT_TOKEN_INACTIVE;
+	publish_context(request, EXEC_CONTEXT_TOKEN_INACTIVE);
+	if (publishing == request)
+		use_local_pair(request);
 	/* The QueryDesc can outlive or be freed before a reset callback. */
 	request->root_query_desc = NULL;
 	if (ActiveExecContextProfile == request)
@@ -112,6 +180,7 @@ ExecContextProfileCreate(MemoryContext context, uint32 capacity)
 	if (last_request_id == PG_UINT64_MAX)
 		elog(ERROR, "executor context request ID exhausted");
 	request = MemoryContextAllocZero(context, sizeof(*request));
+	request->pair = &request->local_pair;
 	request->capacity = capacity;
 	request->descriptors = MemoryContextAllocZero(context,
 													 (capacity + 1) * sizeof(*request->descriptors));
@@ -131,7 +200,7 @@ ExecContextProfileCreate(MemoryContext context, uint32 capacity)
 sig_atomic_t
 ExecContextProfileSampleToken(ExecContextProfileRequest *request)
 {
-	return request->active_token;
+	return ExecContextProfileCurrentToken(request);
 }
 
 static sig_atomic_t
@@ -244,13 +313,13 @@ ExecContextProfileGetExecutionId(EState *estate)
 static ExecContextProfileScope
 enter_token(ExecContextProfileRequest *request, sig_atomic_t token)
 {
-	ExecContextProfileScope saved = {request->request_id, request->active_token, request->unknown_depth};
+	ExecContextProfileScope saved = {request->request_id, ExecContextProfileCurrentToken(request), request->unknown_depth};
 
 	if (request->unknown_depth)
 		token = EXEC_CONTEXT_TOKEN_UNKNOWN;
 	if (request->detached)
 		token = EXEC_CONTEXT_TOKEN_INACTIVE;
-	request->active_token = token;
+	publish_scope(request, token);
 	return saved;
 }
 
@@ -293,7 +362,8 @@ node_token(ExecContextProfileState *state, int id,
 	sig_atomic_t token = EXEC_CONTEXT_TOKEN_UNKNOWN;
 
 	Assert(phase >= EXEC_CONTEXT_PHASE_TUPLE && phase <= EXEC_CONTEXT_PHASE_RESCAN);
-	if (id >= 0 && id <= state->request->capacity)
+	/* Capacity is capped at 2^20. Negative IDs fail the unsigned test. */
+	if ((unsigned int) id <= state->request->capacity)
 	{
 		sig_atomic_t base = state->nodes[id];
 
@@ -342,7 +412,7 @@ ExecContextProfileGuardRun(ExecContextProfileRequest *request,
 {
 	scope->request = request;
 	scope->saved.request_id = request->request_id;
-	scope->saved.saved_token = request->active_token;
+	scope->saved.saved_token = ExecContextProfileCurrentToken(request);
 	scope->saved.saved_unknown_depth = request->unknown_depth;
 	link_scope(scope);
 }
@@ -398,8 +468,8 @@ ExecContextProfileRestore(ExecContextProfileScope saved)
 
 		request->unknown_depth = saved.saved_unknown_depth;
 		pg_compiler_barrier();
-		request->active_token = request->detached ?
-			EXEC_CONTEXT_TOKEN_INACTIVE : saved.saved_token;
+		publish_scope(request, request->detached ?
+			EXEC_CONTEXT_TOKEN_INACTIVE : saved.saved_token);
 		return;
 	}
 	/* The request was already retired by its memory context callback. */
@@ -459,14 +529,14 @@ try_enter_node(PlanState *node, ExecContextProfilePhase phase, sig_atomic_t *sav
 	 * UNKNOWN can also mean an unregistered node at depth zero, so
 	 * only use the implication in one direction.
 	 */
-	saved_token = request->active_token;
+	saved_token = ExecContextProfileCurrentToken(request);
 	if (unlikely((saved_token == EXEC_CONTEXT_TOKEN_UNKNOWN) |
 				 (state->unsupported_mask != 0)))
 		return NULL;
 
 	Assert(!request->detached && request->unknown_depth == 0);
 	token = node_token(state, node->plan->plan_node_id, phase);
-	request->active_token = token;
+	publish_context(request, token);
 	*saved = saved_token;
 	return owner;
 }
@@ -489,8 +559,35 @@ leave_node(ExecContextProfileErrorScope *owner, sig_atomic_t saved_token)
 		/* Even a callback that leaves a mask behind must restore depth. */
 		request->unknown_depth = 0;
 		pg_compiler_barrier();
-		request->active_token = saved_token;
+		publish_context(request, saved_token);
 	}
+}
+
+/*
+ * Keep the common no-timer, no-WAL path in this frame. Dispatch the other
+ * cases to the normal executor wrapper. Re-read the instrument pointer and
+ * its flags on return, just as in ExecProcNodeInstrInline().
+ */
+static pg_always_inline TupleTableSlot *
+profile_instrumented_node(PlanState *node)
+{
+	NodeInstrumentation *instr = node->instrument;
+	TupleTableSlot *result;
+	double		n;
+
+	if (instr->instr.need_timer || instr->instr.need_walusage)
+		return ExecProcNodeInstr(node);
+
+	InstrStartInline(&instr->instr);
+	result = node->ExecProcNodeReal(node);
+	instr = node->instrument;
+	n = TupIsNull(result) ? 0.0 : 1.0;
+	if (unlikely(instr->instr.need_timer || instr->instr.need_walusage))
+		InstrStopNode(instr, n);
+	else
+		InstrStopNodeInline(instr, n);
+
+	return result;
 }
 
 TupleTableSlot *
@@ -504,7 +601,7 @@ ExecProcNodeProfile(PlanState *node)
 	if (!owner)
 		return ExecProcNodeProfileSlow(node);
 	result = node->instrument ?
-		ExecProcNodeInstrInline(node) : node->ExecProcNodeReal(node);
+		profile_instrumented_node(node) : node->ExecProcNodeReal(node);
 
 	leave_node(owner, saved);
 	return result;

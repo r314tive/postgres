@@ -32,7 +32,12 @@ extern ExecWaitSampler *ExecWaitSamplerStart(MemoryContext context,
 extern void ExecWaitSamplerStop(ExecWaitSampler *state);
 
 /* Results are immutable after Stop; the reservoir is not chronological. */
-extern const ExecWaitSample *ExecWaitSamplerGetSamples(ExecWaitSampler *state);
+/*
+ * If rows < retained, each row is weighted. Low 16 bits hold the token,
+ * high 16 bits hold multiplicity minus one. Otherwise all rows are raw.
+ */
+extern const ExecWaitSample *ExecWaitSamplerGetRows(ExecWaitSampler *state,
+												   uint32 *rows);
 extern uint32 ExecWaitSamplerGetRetained(ExecWaitSampler *state);
 extern uint64 ExecWaitSamplerGetDelivered(ExecWaitSampler *state);
 extern bool ExecWaitSamplerFailed(ExecWaitSampler *state);

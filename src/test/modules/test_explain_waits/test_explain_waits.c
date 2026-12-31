@@ -74,11 +74,11 @@ require_context(bool unknown)
 		elog(ERROR, "test requires a live root-only scalar context");
 	if (unknown)
 	{
-		if (request->active_token != EXEC_CONTEXT_TOKEN_UNKNOWN || request->unknown_depth == 0)
+		if (ExecContextProfileCurrentToken(request) != EXEC_CONTEXT_TOKEN_UNKNOWN || request->unknown_depth == 0)
 			elog(ERROR, "excluded execution inherited a root token");
 		return;
 	}
-	descriptor = ExecContextProfileGetDescriptor(request, request->active_token);
+	descriptor = ExecContextProfileGetDescriptor(request, ExecContextProfileCurrentToken(request));
 	if (request->unknown_depth != 0 || descriptor == NULL ||
 		descriptor->phase != EXEC_CONTEXT_PHASE_TUPLE ||
 		descriptor->execution_id != ExecContextProfileGetExecutionId(request->root_query_desc->estate))
@@ -164,34 +164,43 @@ test_explain_waits_instrument(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
-/* Wait for a genuine sampler timeout, without depending on path frames. */
+/*
+ * The external observer never arms the backend's sampler timeout. Keep the
+ * transition stable long enough for an independent tick. TAP still requires
+ * the actual observations and correct attribution in the returned plan.
+ */
 static void
 wait_for_sample(void)
 {
 	ExecContextProfileRequest *request = ActiveExecContextProfile;
 	sig_atomic_t token;
-	uint32 unknown_depth;
-	TimestampTz deadline;
+	uint32		unknown_depth;
+	instr_time	start;
+	instr_time	now;
 
 	CHECK_FOR_INTERRUPTS();
 	if (!get_timeout_active(STATEMENT_TIMEOUT) ||
-		!get_timeout_active(EXPLAIN_WAIT_TIMEOUT))
-		elog(ERROR, "test wait requires statement and sampler timeouts");
-	if (request == NULL || request->detached)
-		elog(ERROR, "test wait requires a scalar request");
-	token = request->active_token;
+		get_timeout_active(EXPLAIN_WAIT_TIMEOUT))
+		elog(ERROR, "test requires statement timeout and no sampler timeout");
+	if (request == NULL || request->detached || obs_slot == NULL)
+		elog(ERROR, "test requires active external capture");
+	token = ExecContextProfileCurrentToken(request);
 	unknown_depth = request->unknown_depth;
 	if (token == EXEC_CONTEXT_TOKEN_INACTIVE)
 		elog(ERROR, "test wait has no active context");
-	deadline = get_timeout_finish_time(EXPLAIN_WAIT_TIMEOUT);
-	while (get_timeout_finish_time(EXPLAIN_WAIT_TIMEOUT) == deadline)
+	INSTR_TIME_SET_CURRENT(start);
+	do
 	{
 		CHECK_FOR_INTERRUPTS();
 		pg_usleep(1000L);
-	}
-	if (ActiveExecContextProfile != request || request->active_token != token ||
-		request->unknown_depth != unknown_depth)
-		elog(ERROR, "sampler timeout changed mainline context");
+		INSTR_TIME_SET_CURRENT(now);
+		INSTR_TIME_SUBTRACT(now, start);
+	} while (INSTR_TIME_GET_MILLISEC(now) < 25.0);
+	if (ActiveExecContextProfile != request ||
+		ExecContextProfileCurrentToken(request) != token ||
+		request->unknown_depth != unknown_depth ||
+		get_timeout_active(EXPLAIN_WAIT_TIMEOUT))
+		elog(ERROR, "external sample changed mainline context");
 }
 
 Datum
@@ -215,10 +224,10 @@ test_explain_waits_nested(PG_FUNCTION_ARGS)
 	sig_atomic_t token;
 
 	require_context(false);
-	token = request->active_token;
+	token = ExecContextProfileCurrentToken(request);
 	run_nested_sql(text_to_cstring(PG_GETARG_TEXT_PP(0)));
 	require_context(false);
-	if (ActiveExecContextProfile != request || request->active_token != token)
+	if (ActiveExecContextProfile != request || ExecContextProfileCurrentToken(request) != token)
 		elog(ERROR, "nested SQL did not restore the root tuple token");
 	PG_RETURN_BOOL(true);
 }
@@ -981,14 +990,14 @@ test_explain_waits_held(PG_FUNCTION_ARGS)
 	sig_atomic_t token;
 
 	require_context(false);
-	token = ActiveExecContextProfile->active_token;
+	token = ExecContextProfileCurrentToken(ActiveExecContextProfile);
 	if (!PortalIsValid(portal) || !portal->holdStore || portal->queryDesc)
 		elog(ERROR, "expected a materialized held cursor");
 	dest.receiveSlot = check_held_slot;
 	if (PortalRunFetch(portal, FETCH_FORWARD, 1, &dest) != 1)
 		elog(ERROR, "expected a row from the held cursor");
 	require_context(false);
-	if (ActiveExecContextProfile->active_token != token)
+	if (ExecContextProfileCurrentToken(ActiveExecContextProfile) != token)
 		elog(ERROR, "held cursor did not restore the root tuple token");
 
 	/* PortalRun also reaches RunFromStore, bypassing PortalRunFetch. */
@@ -996,7 +1005,7 @@ test_explain_waits_held(PG_FUNCTION_ARGS)
 	if (portal->portalPos != 2)
 		elog(ERROR, "expected the second row from the held cursor");
 	require_context(false);
-	if (ActiveExecContextProfile->active_token != token)
+	if (ExecContextProfileCurrentToken(ActiveExecContextProfile) != token)
 		elog(ERROR, "PortalRun did not restore the root tuple token");
 	PG_RETURN_BOOL(true);
 }

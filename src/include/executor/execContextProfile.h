@@ -49,8 +49,8 @@ typedef struct ExecContextProfileState ExecContextProfileState;
 
 typedef struct ExecContextProfileRequest
 {
-	/* A signal-safe scalar identity; zero is inactive, one is unknown. */
-	volatile sig_atomic_t active_token;
+	/* One writer. Points to local_pair except during an active capture. */
+	uint64     *pair;
 	uint32		capacity;
 	uint32		used;
 	uint64		overflow_count;
@@ -68,7 +68,22 @@ typedef struct ExecContextProfileRequest
 	/* Mainline only. A scope may outlive the memory context of its request. */
 	uint64		request_id;
 	struct ExecContextProfileRequest *next_live;
+	uint64      local_pair;
 } ExecContextProfileRequest;
+
+/*
+ * The word contains a complete snapshot, not a pointer or a guard for
+ * another data structure. No cross-location synchronization is needed here.
+ */
+static inline sig_atomic_t
+ExecContextProfileCurrentToken(const ExecContextProfileRequest *request)
+{
+	return (sig_atomic_t) (uint32) __atomic_load_n(request->pair, __ATOMIC_RELAXED);
+}
+
+extern void ExecContextProfileStartPublishing(ExecContextProfileRequest *request,
+											 uint64 *slot);
+extern void ExecContextProfileStopPublishing(void);
 
 /* Current backend request, owned by one serial EXPLAIN execution. */
 extern PGDLLIMPORT ExecContextProfileRequest *ActiveExecContextProfile;
@@ -87,7 +102,7 @@ ExecContextProfileNeedsMask(uint32 mask)
 
 	return request != NULL &&
 		(request->unknown_depth == 0 || request->detached ||
-		 request->active_token != EXEC_CONTEXT_TOKEN_UNKNOWN ||
+		 ExecContextProfileCurrentToken(request) != EXEC_CONTEXT_TOKEN_UNKNOWN ||
 		 (request->unsupported_mask & mask) != mask);
 }
 
@@ -119,7 +134,7 @@ extern void ExecContextProfileUnwind(sigjmp_buf *target);
 
 extern ExecContextProfileRequest *ExecContextProfileCreate(MemoryContext context,
 														 uint32 capacity);
-/* A single volatile scalar read; no allocation or mainline pointer traversal. */
+/* Return the low half of the same single-copy snapshot used by the reader. */
 extern sig_atomic_t ExecContextProfileSampleToken(ExecContextProfileRequest *request);
 /* Drain the collector first. Surviving portals are detached, not destroyed. */
 extern void ExecContextProfileDetach(ExecContextProfileRequest *request);

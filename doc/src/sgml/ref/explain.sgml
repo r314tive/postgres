@@ -334,7 +334,8 @@ ROLLBACK;
       numbers of wait calls or exact wait durations. A single wait can be
       observed more than once, and a short wait can be missed. An observation
       with no reported wait event does not measure CPU execution. Sampling
-      uses irregular timer intervals between 0.5 and 1.5 milliseconds. Late
+      in this experimental build requires a local external reader. It
+      uses irregular polling intervals between 0.5 and 1.5 milliseconds. Late
       delivery can change the observation distribution; schedule resets are
       reported without treating undelivered timer ticks as observations.
      </para>
@@ -348,9 +349,9 @@ ROLLBACK;
       time occupancy.
      </para>
      <para>
-      A sampling failure stops collection and is reported separately.
-      Observations retained before a failure describe an incomplete capture
-      and must not be interpreted as covering the whole execution window.
+      Failure to establish the reader connection raises an error. If the
+      reply fails at the end of execution, the capture is discarded and
+      sampling failure is reported.
      </para>
      <para>
       The profile is limited to one serial root execution. Exclusive node

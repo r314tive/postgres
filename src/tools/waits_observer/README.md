@@ -97,3 +97,42 @@ A failed final exchange discards the capture and reports sampling failure.
 An unprofiled query does not require the reader. The wait reporting hooks
 still have a disabled-path check. This branch makes no claim of zero
 overhead, parallel attribution, or suitability for production.
+
+## Cost of restoring the executor context
+
+The slow tuple path now saves the prior token from one load of the
+published word. An existing mask or an unsupported estate forces UNKNOWN,
+so that path can skip the node lookup. An unknown token alone is
+insufficient. A missing node ID can also produce UNKNOWN at depth zero,
+where a child may still have a valid ID.
+
+On normal return the linked scope supplies the surviving request.
+Detaching a request clears the scope pointer before the request can be
+freed. Read the current wait event again on return and compare both
+halves of the word. The handler and error unwind path are unchanged.
+
+A local comparison against `c07af7b` used PostgreSQL 20devel on native
+macOS 26.6.2 arm64, Apple M4 Pro, 48 GiB, Apple Clang 17, Meson
+`debugoptimized`, one serial query and an external reader. JIT and
+parallel query were disabled. This was a shared desktop without CPU
+pinning. Each comparison used 12 paired forward and reverse runs.
+
+One test appended two one-row loopback postgres_fdw scans to a local
+750,000-row scan and summed the result, once with buffer accounting
+and once without it. With async-capable scans, all 1,500,006 tuple
+calls used the slow path. The number of list elements visited during
+restoration fell from 1,500,026 to 20. Both versions wrote the mapped
+word four times in the executor publisher. This count excludes wait
+hooks and capture start and stop.
+
+The median change in main backend CPU with WAITS enabled was −1.74%
+in a matched link order and −2.06% in independent default builds.
+The latter comparison still showed about 25% extra CPU for WAITS
+relative to OFF. The two FDW service backends are excluded. Async
+execution still reports unknown context. This test measures the cost
+of maintaining that state and provides no new node attribution.
+
+There was no general speedup. In the independent builds a four-query
+scan, limit and loop group used 0.48% more CPU, and a repeated hash
+build group used 0.52% more. The first group never entered the changed
+function. Code placement and run-to-run variation remain relevant.

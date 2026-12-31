@@ -482,10 +482,11 @@ ExecContextProfileRestore(ExecContextProfileScope saved)
 static pg_noinline TupleTableSlot *
 ExecProcNodeProfileSlow(PlanState *node)
 {
+	ExecContextProfileState *state = node->state->es_context_profile;
 	ExecContextProfileErrorScope scope;
 	TupleTableSlot *result;
 
-	if (node->state->es_context_profile == NULL)
+	if (state == NULL)
 	{
 		if (node->instrument)
 			node->ExecProcNode = ExecProcNodeInstr;
@@ -493,9 +494,47 @@ ExecProcNodeProfileSlow(PlanState *node)
 			node->ExecProcNode = node->ExecProcNodeReal;
 		return node->ExecProcNode(node);
 	}
-	ExecContextProfileEnterNodeScope(node, EXEC_CONTEXT_PHASE_TUPLE, &scope);
+	{
+		ExecContextProfileRequest *request = state->request;
+		uint32		depth = request->unknown_depth;
+		uint32		mask = state->unsupported_mask;
+		uint64		previous = __atomic_load_n(request->pair, __ATOMIC_RELAXED);
+		sig_atomic_t token;
+		uint64		value;
+
+		Assert(!request->detached);
+		/* A mask dominates any ID, even one missing from the map. */
+		if (unlikely((depth | mask) != 0))
+			token = EXEC_CONTEXT_TOKEN_UNKNOWN;
+		else
+			token = node_token(state, node->plan->plan_node_id,
+							   EXEC_CONTEXT_PHASE_TUPLE);
+		value = context_pair(token);
+		scope.request = request;
+		scope.saved.request_id = request->request_id;
+		scope.saved.saved_token = (sig_atomic_t) (uint32) previous;
+		scope.saved.saved_unknown_depth = depth;
+		if (previous != value)
+			__atomic_store_n(request->pair, value, __ATOMIC_RELAXED);
+		/* Publish UNKNOWN before adding this frame's mask. */
+		if (unlikely(mask != 0))
+		{
+			request->unknown_depth++;
+			request->unsupported_mask |= mask;
+		}
+		link_scope(&scope);
+	}
 	result = node->instrument ? ExecProcNodeInstr(node) : node->ExecProcNodeReal(node);
-	ExecContextProfileRestoreNodeScope(&scope);
+	Assert(error_scopes == &scope);
+	error_scopes = scope.previous;
+	if (scope.request)
+	{
+		/* Do not use the pre-callback state or request. */
+		Assert(scope.request->request_id == scope.saved.request_id);
+		scope.request->unknown_depth = scope.saved.saved_unknown_depth;
+		pg_compiler_barrier();
+		publish_scope(scope.request, scope.saved.saved_token);
+	}
 	return result;
 }
 
